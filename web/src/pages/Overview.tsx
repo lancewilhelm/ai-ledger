@@ -3,9 +3,10 @@ import { api, filterParams, rangeBounds, tzOffsetMinutes } from '../api'
 import { useApp } from '../context'
 import { useAsync, usePersistentState } from '../hooks'
 import { fmtBytes, fmtCompact, fmtDate, fmtInt, fmtPct, fmtRelative, fmtUSD } from '../format'
-import type { BreakdownRow, OverviewResponse, TimeseriesResponse } from '../types'
+import type { BreakdownRow, OverviewResponse, TimeseriesResponse, WrappedResponse } from '../types'
 import { Card, Empty, ErrorBox, Icon, Segmented, Spinner, Tabs, assignSeriesColors, colorFor, type ColorMode } from '../components/ui'
 import TimeseriesChart, { type Bucket, type ChartType, type GroupBy, type Metric } from '../components/TimeseriesChart'
+import OverviewAnalytics, { ActivityHighlights } from '../components/OverviewAnalytics'
 import Onboarding from '../components/Onboarding'
 
 function Kpi({ label, value, sub, children }: { label: string; value: string; sub?: React.ReactNode; children?: React.ReactNode }) {
@@ -48,12 +49,13 @@ function TokenBar({ t }: { t: OverviewResponse['totals'] }) {
   )
 }
 
-type BreakKey = 'by_harness' | 'by_model' | 'by_device' | 'by_project'
-const BREAK_TABS: { value: BreakKey; label: string; filter: 'harness' | 'model' | 'device' | 'project' }[] = [
+type BreakKey = 'by_harness' | 'by_model' | 'by_device' | 'by_project' | 'by_effort'
+const BREAK_TABS: { value: BreakKey; label: string; filter?: 'harness' | 'model' | 'device' | 'project' }[] = [
   { value: 'by_harness', label: 'Harness', filter: 'harness' },
   { value: 'by_model', label: 'Model', filter: 'model' },
   { value: 'by_device', label: 'Device', filter: 'device' },
   { value: 'by_project', label: 'Project', filter: 'project' },
+  { value: 'by_effort', label: 'Effort' },
 ]
 
 function Breakdown({ data }: { data: OverviewResponse }) {
@@ -110,15 +112,22 @@ function Breakdown({ data }: { data: OverviewResponse }) {
             <tbody>
               {rows.map((r, i) => {
                 const share = shareBy === 'cost' ? r.cost_share : r.total_tokens / totTok
-                const active = filters[def.filter] === r.key
+                const filterKey = def.filter
+                const active = filterKey ? filters[filterKey] === r.key : false
                 const colorKey = r.key || r.label
                 const color = rowColors.get(colorKey) ?? colorFor(colorKey, i)
                 return (
                   <tr
                     key={r.key + i}
-                    className={`clickable ${active ? 'selected' : ''}`}
-                    onClick={() => setFilter(def.filter, active ? '' : r.key)}
-                    title={active ? 'Click to remove filter' : `Filter by ${def.label.toLowerCase()}: ${r.label || r.key}`}
+                    className={`${filterKey ? 'clickable' : ''} ${active ? 'selected' : ''}`}
+                    onClick={filterKey ? () => setFilter(filterKey, active ? '' : r.key) : undefined}
+                    title={
+                      filterKey
+                        ? active
+                          ? 'Click to remove filter'
+                          : `Filter by ${def.label.toLowerCase()}: ${r.label || r.key}`
+                        : undefined
+                    }
                   >
                     <td className="label-cell">
                       <div className="label-inner" title={r.label || r.key}>
@@ -169,6 +178,10 @@ export default function OverviewPage() {
 
   const fkey = JSON.stringify(filters)
   const ov = useAsync<OverviewResponse>((s) => api.get('/api/overview', filterParams(filters), s), [fkey, refreshKey])
+  const wr = useAsync<WrappedResponse>(
+    (s) => api.get('/api/wrapped', filterParams(filters, { tz_offset: tzOffsetMinutes() }), s),
+    [fkey, refreshKey],
+  )
   const ts = useAsync<TimeseriesResponse & { from: Date | null; to: Date }>(
     async (s) => {
       // Resolve the range once so the chart's empty buckets match exactly what was queried.
@@ -237,6 +250,8 @@ export default function OverviewPage() {
         />
       </div>
 
+      {wr.data && <ActivityHighlights data={wr.data} />}
+
       <Card
         title="Usage over time"
         className="chart-card"
@@ -300,6 +315,8 @@ export default function OverviewPage() {
       </Card>
 
       <Breakdown data={d} />
+
+      {wr.data && <OverviewAnalytics data={wr.data} onOpenWrapped={() => navigate('wrapped')} />}
     </div>
   )
 }

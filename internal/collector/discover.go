@@ -159,6 +159,112 @@ func Discover(cfg Config) ([]CandidateFile, error) {
 		})
 	}
 
+	// 3b. Native Antigravity IDE / agy CLI conversations & quota logs (~/.gemini/antigravity*)
+	if !cfg.Sources.DisableAG && cfg.Sources.GeminiDir != "" && dirExists(cfg.Sources.GeminiDir) {
+		if !cfg.Sources.DisableSQLite {
+			for _, sub := range []string{"antigravity/conversations", "antigravity-cli/conversations"} {
+				convDir := filepath.Join(cfg.Sources.GeminiDir, sub)
+				if !dirExists(convDir) {
+					continue
+				}
+				entries, _ := os.ReadDir(convDir)
+				for _, e := range entries {
+					if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".db") {
+						continue
+					}
+					p := filepath.Join(convDir, e.Name())
+					info, err := e.Info()
+					if err != nil || info.Size() == 0 {
+						continue
+					}
+					rel := filepath.ToSlash(filepath.Join(sub, e.Name())) + ".zst"
+					out = append(out, CandidateFile{
+						Source:   protocol.SourceAntigravityDB,
+						RelPath:  rel,
+						AbsPath:  p,
+						FileKind: protocol.FileKindSQLiteSnapshot,
+						Size:     info.Size(),
+						Mtime:    maxSQLiteMtime(p, info.ModTime().Unix()),
+						IsAppend: false,
+					})
+				}
+			}
+		}
+		logDir := filepath.Join(cfg.Sources.GeminiDir, "antigravity-cli", "log")
+		if dirExists(logDir) {
+			entries, _ := os.ReadDir(logDir)
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".log") {
+					continue
+				}
+				p := filepath.Join(logDir, e.Name())
+				info, err := e.Info()
+				if err != nil || info.Size() == 0 {
+					continue
+				}
+				out = append(out, CandidateFile{
+					Source:   protocol.SourceAntigravityLog,
+					RelPath:  filepath.ToSlash(filepath.Join("antigravity-cli/log", e.Name())),
+					AbsPath:  p,
+					FileKind: protocol.FileKindOther,
+					Size:     info.Size(),
+					Mtime:    info.ModTime().Unix(),
+					IsAppend: true,
+				})
+			}
+		}
+	}
+
+	// 3c. Plan-limit quota sources (~/.claude.json slim quota snapshot, CodexBar history, collector limits.jsonl)
+	if !cfg.Sources.DisableClaude && cfg.Sources.ClaudeConfigPath != "" {
+		if st, err := os.Stat(cfg.Sources.ClaudeConfigPath); err == nil && !st.IsDir() && st.Size() > 0 {
+			out = append(out, CandidateFile{
+				Source:   protocol.SourceClaudeConfig,
+				RelPath:  "claude-quota.json",
+				AbsPath:  cfg.Sources.ClaudeConfigPath,
+				FileKind: protocol.FileKindJSON,
+				Size:     st.Size(),
+				Mtime:    st.ModTime().Unix(),
+				IsAppend: false,
+			})
+		}
+	}
+	if cfg.Sources.LimitsPath != "" {
+		if st, err := os.Stat(cfg.Sources.LimitsPath); err == nil && !st.IsDir() && st.Size() > 0 {
+			out = append(out, CandidateFile{
+				Source:   protocol.SourceLimits,
+				RelPath:  "limits.jsonl",
+				AbsPath:  cfg.Sources.LimitsPath,
+				FileKind: protocol.FileKindJSONL,
+				Size:     st.Size(),
+				Mtime:    st.ModTime().Unix(),
+				IsAppend: true,
+			})
+		}
+	}
+	if cfg.Sources.CodexBarDir != "" && dirExists(cfg.Sources.CodexBarDir) {
+		entries, _ := os.ReadDir(cfg.Sources.CodexBarDir)
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+				continue
+			}
+			p := filepath.Join(cfg.Sources.CodexBarDir, e.Name())
+			info, err := e.Info()
+			if err != nil || info.Size() == 0 {
+				continue
+			}
+			out = append(out, CandidateFile{
+				Source:   protocol.SourceLimits,
+				RelPath:  filepath.ToSlash(filepath.Join("codexbar", e.Name())),
+				AbsPath:  p,
+				FileKind: protocol.FileKindJSON,
+				Size:     info.Size(),
+				Mtime:    info.ModTime().Unix(),
+				IsAppend: false,
+			})
+		}
+	}
+
 	// 4. T3 Code: usage-model-rates.json + statev2.sqlite online snapshot
 	if !cfg.Sources.DisableT3 && dirExists(cfg.Sources.T3Dir) {
 		ratesPath := filepath.Join(cfg.Sources.T3Dir, "usage-model-rates.json")

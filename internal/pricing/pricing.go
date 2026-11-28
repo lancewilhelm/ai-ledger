@@ -19,13 +19,22 @@ const (
 	SourceOverride      = "override"
 )
 
-// ModelRate holds per-token USD rates for a model.
+// ModelRate holds per-token USD rates for a model, including optional
+// priority/fast tier rates and long-context (>200k input) rates from LiteLLM tables.
 type ModelRate struct {
-	InputPerToken      float64 `json:"input_cost_per_token"`
-	OutputPerToken     float64 `json:"output_cost_per_token"`
-	CacheReadPerToken  float64 `json:"cache_read_input_token_cost"`
-	CacheWrite5mPerTok float64 `json:"cache_creation_input_token_cost"`
-	CacheWrite1hPerTok float64 `json:"cache_creation_input_token_cost_above_1hr"`
+	InputPerToken               float64 `json:"input_cost_per_token"`
+	OutputPerToken              float64 `json:"output_cost_per_token"`
+	CacheReadPerToken           float64 `json:"cache_read_input_token_cost"`
+	CacheWrite5mPerTok          float64 `json:"cache_creation_input_token_cost"`
+	CacheWrite1hPerTok          float64 `json:"cache_creation_input_token_cost_above_1hr"`
+	InputPerTokenPriority       float64 `json:"input_cost_per_token_priority,omitempty"`
+	OutputPerTokenPriority      float64 `json:"output_cost_per_token_priority,omitempty"`
+	CacheReadPerTokenPriority   float64 `json:"cache_read_input_token_cost_priority,omitempty"`
+	CacheWritePerTokenPriority  float64 `json:"cache_creation_input_token_cost_priority,omitempty"`
+	InputPerTokenAbove200k      float64 `json:"input_cost_per_token_above_200k_tokens,omitempty"`
+	OutputPerTokenAbove200k     float64 `json:"output_cost_per_token_above_200k_tokens,omitempty"`
+	CacheReadPerTokenAbove200k  float64 `json:"cache_read_input_token_cost_above_200k_tokens,omitempty"`
+	CacheWritePerTokenAbove200k float64 `json:"cache_creation_input_token_cost_above_200k_tokens,omitempty"`
 }
 
 // PerMillionRates holds USD rates per 1,000,000 tokens for display and editing.
@@ -524,8 +533,14 @@ func (c *Calculator) Sources() []SourceSummary {
 	return out
 }
 
-// EstimateCost calculates USD cost for a single usage event.
+// EstimateCost calculates USD cost for a single usage event using standard tier pricing.
 func (c *Calculator) EstimateCost(model string, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64) float64 {
+	return c.EstimateCostWithTier(model, "", input, cachedRead, cacheWrite5m, cacheWrite1h, output)
+}
+
+// EstimateCostWithTier calculates USD cost for a single usage event, applying
+// priority/fast tier rates or >200k long-context rates when present in the rate table.
+func (c *Calculator) EstimateCostWithTier(model, serviceTier string, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64) float64 {
 	rate, ok := c.Lookup(model)
 	if !ok {
 		return 0
@@ -533,11 +548,53 @@ func (c *Calculator) EstimateCost(model string, input, cachedRead, cacheWrite5m,
 	if input < 0 {
 		input = 0
 	}
-	cost := float64(input)*rate.InputPerToken +
-		float64(cachedRead)*rate.CacheReadPerToken +
-		float64(cacheWrite5m)*rate.CacheWrite5mPerTok +
-		float64(cacheWrite1h)*rate.CacheWrite1hPerTok +
-		float64(output)*rate.OutputPerToken
+	inRate := rate.InputPerToken
+	outRate := rate.OutputPerToken
+	crRate := rate.CacheReadPerToken
+	cw5Rate := rate.CacheWrite5mPerTok
+	cw1Rate := rate.CacheWrite1hPerTok
+
+	tier := strings.ToLower(strings.TrimSpace(serviceTier))
+	totalContext := input + cachedRead + cacheWrite5m + cacheWrite1h
+	if (tier == "priority" || tier == "fast") && (rate.InputPerTokenPriority > 0 || rate.OutputPerTokenPriority > 0) {
+		if rate.InputPerTokenPriority > 0 {
+			inRate = rate.InputPerTokenPriority
+		}
+		if rate.OutputPerTokenPriority > 0 {
+			outRate = rate.OutputPerTokenPriority
+		}
+		if rate.CacheReadPerTokenPriority > 0 {
+			crRate = rate.CacheReadPerTokenPriority
+		}
+		if rate.CacheWritePerTokenPriority > 0 {
+			cw5Rate = rate.CacheWritePerTokenPriority
+			if cw1Rate > 0 && rate.CacheWrite5mPerTok > 0 {
+				cw1Rate = cw5Rate * (rate.CacheWrite1hPerTok / rate.CacheWrite5mPerTok)
+			}
+		}
+	} else if totalContext > 200_000 && (rate.InputPerTokenAbove200k > 0 || rate.OutputPerTokenAbove200k > 0) {
+		if rate.InputPerTokenAbove200k > 0 {
+			inRate = rate.InputPerTokenAbove200k
+		}
+		if rate.OutputPerTokenAbove200k > 0 {
+			outRate = rate.OutputPerTokenAbove200k
+		}
+		if rate.CacheReadPerTokenAbove200k > 0 {
+			crRate = rate.CacheReadPerTokenAbove200k
+		}
+		if rate.CacheWritePerTokenAbove200k > 0 {
+			cw5Rate = rate.CacheWritePerTokenAbove200k
+			if cw1Rate > 0 && rate.CacheWrite5mPerTok > 0 {
+				cw1Rate = cw5Rate * (rate.CacheWrite1hPerTok / rate.CacheWrite5mPerTok)
+			}
+		}
+	}
+
+	cost := float64(input)*inRate +
+		float64(cachedRead)*crRate +
+		float64(cacheWrite5m)*cw5Rate +
+		float64(cacheWrite1h)*cw1Rate +
+		float64(output)*outRate
 	return cost
 }
 

@@ -153,6 +153,15 @@ func TestEndToEndCollectorIngestAndAPI(t *testing.T) {
 	if ov.Totals.SessionCount != 2 {
 		t.Errorf("expected 2 sessions, got %d", ov.Totals.SessionCount)
 	}
+
+	// Query /api/wrapped
+	wr := getJSON[protocol.WrappedResponse](t, ts.URL+"/api/wrapped?tz_offset=0")
+	if wr.Events != 3 || wr.Sessions != 2 {
+		t.Errorf("unexpected wrapped response: events=%d sessions=%d", wr.Events, wr.Sessions)
+	}
+	if len(wr.Hours) != 24 || len(wr.Weekdays) != 7 {
+		t.Errorf("expected 24 hours and 7 weekdays in wrapped, got %d / %d", len(wr.Hours), len(wr.Weekdays))
+	}
 	if ov.Totals.APICallCount != 3 {
 		t.Errorf("expected 3 API calls (2 codex + 1 claude), got %d", ov.Totals.APICallCount)
 	}

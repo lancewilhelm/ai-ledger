@@ -63,6 +63,10 @@ func (r *Registry) parseCodex(ctx context.Context, in FileInput) (*store.ParsedF
 	var prevTotalIn, prevTotalOut int64
 
 	var rateLimits []protocol.RateLimitSnapshot
+	var limitReadings []protocol.LimitReadingRecord
+	var limitEvents []protocol.LimitEventRecord
+	var lastInputTS time.Time
+	var currentServiceTier string
 
 	// Fallback native ID from filename if session_meta is absent
 	base := filepath.Base(in.RelPath)
@@ -207,12 +211,17 @@ func (r *Registry) parseCodex(ctx context.Context, in FileInput) (*store.ParsedF
 				if uncachedIn < 0 {
 					uncachedIn = 0
 				}
-				cost := r.Pricing.EstimateCost(model, uncachedIn, rec.Usage.CachedInputTokens, rec.Usage.CacheWriteInputTokens, 0, rec.Usage.OutputTokens)
+				cost := r.Pricing.EstimateCostWithTier(model, currentServiceTier, uncachedIn, rec.Usage.CachedInputTokens, rec.Usage.CacheWriteInputTokens, 0, rec.Usage.OutputTokens)
 				sid := ensureSessionID()
 				evTS := ts
 				if evTS.IsZero() {
 					evTS = startedAt
 				}
+				var waitMs int64
+				if !lastInputTS.IsZero() && evTS.After(lastInputTS) {
+					waitMs = clampWaitMs(evTS.Sub(lastInputTS).Milliseconds())
+				}
+				lastInputTS = evTS
 				primaryUsage = append(primaryUsage, protocol.UsageEventRecord{
 					ID:                 stableID("use", sid, "tur", fmt.Sprintf("%d", lineNum), rec.ResponseID),
 					SessionID:          sid,
@@ -228,7 +237,9 @@ func (r *Registry) parseCodex(ctx context.Context, in FileInput) (*store.ParsedF
 					ReasoningTokens:    rec.Usage.ReasoningOutputTokens,
 					ContextWindow:      contextWin,
 					Effort:             currentEff,
+					ServiceTier:        currentServiceTier,
 					EstimatedCostUSD:   cost,
+					WaitMs:             waitMs,
 					RawUsageJSON:       string(cl.Payload),
 				})
 			}
@@ -269,12 +280,17 @@ func (r *Registry) parseCodex(ctx context.Context, in FileInput) (*store.ParsedF
 						if uncachedIn < 0 {
 							uncachedIn = 0
 						}
-						cost := r.Pricing.EstimateCost(model, uncachedIn, last.CachedInputTokens, last.CacheWriteInputTokens, 0, last.OutputTokens)
+						cost := r.Pricing.EstimateCostWithTier(model, currentServiceTier, uncachedIn, last.CachedInputTokens, last.CacheWriteInputTokens, 0, last.OutputTokens)
 						sid := ensureSessionID()
 						evTS := ts
 						if evTS.IsZero() {
 							evTS = startedAt
 						}
+						var waitMs int64
+						if !lastInputTS.IsZero() && evTS.After(lastInputTS) {
+							waitMs = clampWaitMs(evTS.Sub(lastInputTS).Milliseconds())
+						}
+						lastInputTS = evTS
 						fallbackUsage = append(fallbackUsage, protocol.UsageEventRecord{
 							ID:                 stableID("use", sid, "tc", fmt.Sprintf("%d", lineNum)),
 							SessionID:          sid,
@@ -289,7 +305,9 @@ func (r *Registry) parseCodex(ctx context.Context, in FileInput) (*store.ParsedF
 							ReasoningTokens:    last.ReasoningOutputTokens,
 							ContextWindow:      contextWin,
 							Effort:             currentEff,
+							ServiceTier:        currentServiceTier,
 							EstimatedCostUSD:   cost,
+							WaitMs:             waitMs,
 							RawUsageJSON:       string(cl.Payload),
 						})
 					}
@@ -299,10 +317,16 @@ func (r *Registry) parseCodex(ctx context.Context, in FileInput) (*store.ParsedF
 						LimitID  string `json:"limit_id"`
 						PlanType string `json:"plan_type"`
 						Primary  *struct {
-							UsedPercent float64 `json:"used_percent"`
+							UsedPercent       float64 `json:"used_percent"`
+							WindowMinutes     int     `json:"window_minutes"`
+							WindowDurationMin int     `json:"window_duration_mins"`
+							ResetsAt          any     `json:"resets_at"`
 						} `json:"primary"`
 						Secondary *struct {
-							UsedPercent float64 `json:"used_percent"`
+							UsedPercent       float64 `json:"used_percent"`
+							WindowMinutes     int     `json:"window_minutes"`
+							WindowDurationMin int     `json:"window_duration_mins"`
+							ResetsAt          any     `json:"resets_at"`
 						} `json:"secondary"`
 					}
 					if json.Unmarshal(ev.RateLimits, &rl) == nil {
@@ -317,15 +341,92 @@ func (r *Registry) parseCodex(ctx context.Context, in FileInput) (*store.ParsedF
 							PlanType:  rl.PlanType,
 							RawJSON:   string(ev.RateLimits),
 						}
+						lid := strings.ToLower(strings.TrimSpace(rl.LimitID))
+						if lid == "" {
+							lid = "codex"
+						}
+						plan := strings.ToLower(strings.TrimSpace(rl.PlanType))
 						if rl.Primary != nil {
 							v := rl.Primary.UsedPercent
 							snap.PrimaryUsedPct = &v
+							mins := rl.Primary.WindowMinutes
+							if mins <= 0 {
+								mins = rl.Primary.WindowDurationMin
+							}
+							if mins <= 0 {
+								mins = 300
+							}
+							limitReadings = append(limitReadings, protocol.LimitReadingRecord{
+								ID:           stableID("lr", sid, fmt.Sprintf("%d:p", lineNum)),
+								DeviceID:     in.DeviceID,
+								SourceFileID: in.FileID,
+								SessionID:    sid,
+								Timestamp:    ts,
+								Provider:     "codex",
+								LimitID:      lid,
+								WindowName:   fmt.Sprintf("%s:%dm", lid, mins),
+								UsedPercent:  v,
+								ResetsAt:     parseAnyTimePtr(rl.Primary.ResetsAt),
+								PlanType:     plan,
+								Source:       "codex-rollout",
+							})
 						}
 						if rl.Secondary != nil {
 							v := rl.Secondary.UsedPercent
 							snap.SecondaryUsedPct = &v
+							mins := rl.Secondary.WindowMinutes
+							if mins <= 0 {
+								mins = rl.Secondary.WindowDurationMin
+							}
+							if mins <= 0 {
+								mins = 10080
+							}
+							limitReadings = append(limitReadings, protocol.LimitReadingRecord{
+								ID:           stableID("lr", sid, fmt.Sprintf("%d:s", lineNum)),
+								DeviceID:     in.DeviceID,
+								SourceFileID: in.FileID,
+								SessionID:    sid,
+								Timestamp:    ts,
+								Provider:     "codex",
+								LimitID:      lid,
+								WindowName:   fmt.Sprintf("%s:%dm", lid, mins),
+								UsedPercent:  v,
+								ResetsAt:     parseAnyTimePtr(rl.Secondary.ResetsAt),
+								PlanType:     plan,
+								Source:       "codex-rollout",
+							})
 						}
 						rateLimits = append(rateLimits, snap)
+					}
+				}
+			} else if ev.Type == "task_complete" || ev.Type == "error" {
+				var errEv struct {
+					Error *struct {
+						CodexErrorInfo string `json:"codex_error_info"`
+						Message        string `json:"message"`
+					} `json:"error"`
+					CodexErrorInfo string `json:"codex_error_info"`
+				}
+				if json.Unmarshal(cl.Payload, &errEv) == nil {
+					info := errEv.CodexErrorInfo
+					if info == "" && errEv.Error != nil {
+						info = errEv.Error.CodexErrorInfo
+					}
+					if strings.EqualFold(info, "usage_limit_exceeded") {
+						sid := ensureSessionID()
+						limitEvents = append(limitEvents, protocol.LimitEventRecord{
+							ID:           stableID("le", sid, fmt.Sprintf("%d", lineNum)),
+							DeviceID:     in.DeviceID,
+							SourceFileID: in.FileID,
+							SessionID:    sid,
+							Timestamp:    ts,
+							Provider:     "codex",
+							Kind:         "hit",
+							Model:        currentModel,
+							Harness:      protocol.SourceCodex,
+							Attempts:     1,
+							Source:       "codex-rollout",
+						})
 					}
 				}
 			}
@@ -363,6 +464,9 @@ func (r *Registry) parseCodex(ctx context.Context, in FileInput) (*store.ParsedF
 				role := item.Role
 				if role == "" {
 					role = "assistant"
+				}
+				if role == "user" && !ts.IsZero() {
+					lastInputTS = ts
 				}
 				// Skip developer/system preamble when picking session title
 				if firstTitle == "" && role == "user" && strings.TrimSpace(text) != "" && !strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md") && !strings.HasPrefix(strings.TrimSpace(text), "<environment_context>") {
@@ -526,11 +630,13 @@ func (r *Registry) parseCodex(ctx context.Context, in FileInput) (*store.ParsedF
 	}
 
 	return &store.ParsedFileBundle{
-		Sessions:   []protocol.SessionSummary{sess},
-		Messages:   messages,
-		ToolCalls:  toolCalls,
-		Usage:      usageEvents,
-		RateLimits: rateLimits,
+		Sessions:      []protocol.SessionSummary{sess},
+		Messages:      messages,
+		ToolCalls:     toolCalls,
+		Usage:         usageEvents,
+		RateLimits:    rateLimits,
+		LimitReadings: limitReadings,
+		LimitEvents:   limitEvents,
 	}, nil
 }
 

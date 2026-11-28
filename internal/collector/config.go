@@ -21,25 +21,30 @@ type Config struct {
 
 // SourcesConfig enables/configures built-in AI harness paths.
 type SourcesConfig struct {
-	CodexDir       string `json:"codex_dir,omitempty"`
-	ClaudeDir      string `json:"claude_dir,omitempty"`
-	AntigravityDir string `json:"antigravity_dir,omitempty"`
-	T3Dir          string `json:"t3_dir,omitempty"`
-	HermesDir      string `json:"hermes_dir,omitempty"`
-	ZedDataDir     string `json:"zed_data_dir,omitempty"`
-	ZedConfigDir   string `json:"zed_config_dir,omitempty"`
-	VSCodeUserDir  string `json:"vscode_user_dir,omitempty"`
-	CopilotDir     string `json:"copilot_dir,omitempty"`
-	DisableCodex   bool   `json:"disable_codex,omitempty"`
-	DisableClaude  bool   `json:"disable_claude,omitempty"`
-	DisableAG      bool   `json:"disable_antigravity,omitempty"`
-	DisableT3      bool   `json:"disable_t3,omitempty"`
-	DisableHermes  bool   `json:"disable_hermes,omitempty"`
-	DisableZed     bool   `json:"disable_zed,omitempty"`
-	DisableVSCode  bool   `json:"disable_vscode_chat,omitempty"`
-	DisableCopilot bool   `json:"disable_copilot_cli,omitempty"`
-	DisableSQLite  bool   `json:"disable_sqlite_snapshots,omitempty"`
-	FullT3Snapshot bool   `json:"full_t3_snapshot,omitempty"` // default false: extract compact T3 metadata/orchestration tables only
+	CodexDir         string `json:"codex_dir,omitempty"`
+	ClaudeDir        string `json:"claude_dir,omitempty"`
+	ClaudeConfigPath string `json:"claude_config_path,omitempty"`
+	AntigravityDir   string `json:"antigravity_dir,omitempty"`
+	GeminiDir        string `json:"gemini_dir,omitempty"`
+	T3Dir            string `json:"t3_dir,omitempty"`
+	HermesDir        string `json:"hermes_dir,omitempty"`
+	ZedDataDir       string `json:"zed_data_dir,omitempty"`
+	ZedConfigDir     string `json:"zed_config_dir,omitempty"`
+	VSCodeUserDir    string `json:"vscode_user_dir,omitempty"`
+	CopilotDir       string `json:"copilot_dir,omitempty"`
+	CodexBarDir      string `json:"codexbar_dir,omitempty"`
+	LimitsPath       string `json:"limits_path,omitempty"`
+	DisableCodex     bool   `json:"disable_codex,omitempty"`
+	DisableClaude    bool   `json:"disable_claude,omitempty"`
+	DisableAG        bool   `json:"disable_antigravity,omitempty"`
+	DisableT3        bool   `json:"disable_t3,omitempty"`
+	DisableHermes    bool   `json:"disable_hermes,omitempty"`
+	DisableZed       bool   `json:"disable_zed,omitempty"`
+	DisableVSCode    bool   `json:"disable_vscode_chat,omitempty"`
+	DisableCopilot   bool   `json:"disable_copilot_cli,omitempty"`
+	DisableQuotaPoll bool   `json:"disable_quota_poll,omitempty"`
+	DisableSQLite    bool   `json:"disable_sqlite_snapshots,omitempty"`
+	FullT3Snapshot   bool   `json:"full_t3_snapshot,omitempty"` // default false: extract compact T3 metadata/orchestration tables only
 }
 
 // ExtraSource lets users archive arbitrary extra directories (e.g., opencode, gemini CLI, cursor).
@@ -62,10 +67,12 @@ func DefaultConfig() Config {
 	}
 	zedDataDir := filepath.Join(dataDir, "zed")
 	vscodeUserDir := filepath.Join(configDir, "Code", "User")
+	codexBarDir := filepath.Join(dataDir, "codexbar", "history")
 	if runtime.GOOS == "darwin" {
 		appSupport := filepath.Join(home, "Library", "Application Support")
 		zedDataDir = filepath.Join(appSupport, "Zed")
 		vscodeUserDir = filepath.Join(appSupport, "Code", "User")
+		codexBarDir = filepath.Join(appSupport, "CodexBar", "history")
 	}
 	copilotDir := os.Getenv("COPILOT_HOME")
 	if copilotDir == "" {
@@ -77,15 +84,19 @@ func DefaultConfig() Config {
 		SnapshotIntervalMinutes: 30,
 		ChunkSizeBytes:          8 << 20, // 8 MiB
 		Sources: SourcesConfig{
-			CodexDir:       filepath.Join(home, ".codex"),
-			ClaudeDir:      filepath.Join(home, ".claude"),
-			AntigravityDir: filepath.Join(home, ".t3", "userdata", "providers", "antigravity"),
-			T3Dir:          filepath.Join(home, ".t3", "userdata"),
-			HermesDir:      filepath.Join(home, ".hermes"),
-			ZedDataDir:     zedDataDir,
-			ZedConfigDir:   filepath.Join(configDir, "zed"),
-			VSCodeUserDir:  vscodeUserDir,
-			CopilotDir:     copilotDir,
+			CodexDir:         filepath.Join(home, ".codex"),
+			ClaudeDir:        filepath.Join(home, ".claude"),
+			ClaudeConfigPath: filepath.Join(home, ".claude.json"),
+			AntigravityDir:   filepath.Join(home, ".t3", "userdata", "providers", "antigravity"),
+			GeminiDir:        filepath.Join(home, ".gemini"),
+			T3Dir:            filepath.Join(home, ".t3", "userdata"),
+			HermesDir:        filepath.Join(home, ".hermes"),
+			ZedDataDir:       zedDataDir,
+			ZedConfigDir:     filepath.Join(configDir, "zed"),
+			VSCodeUserDir:    vscodeUserDir,
+			CopilotDir:       copilotDir,
+			CodexBarDir:      codexBarDir,
+			LimitsPath:       filepath.Join(home, ".local", "state", "ai-ledger", "limits.jsonl"),
 		},
 	}
 }
@@ -158,10 +169,14 @@ func (c *Config) ApplyDefaults() {
 		configured *string
 		fallback   string
 	}{
+		{&c.Sources.ClaudeConfigPath, def.Sources.ClaudeConfigPath},
+		{&c.Sources.GeminiDir, def.Sources.GeminiDir},
 		{&c.Sources.ZedDataDir, def.Sources.ZedDataDir},
 		{&c.Sources.ZedConfigDir, def.Sources.ZedConfigDir},
 		{&c.Sources.VSCodeUserDir, def.Sources.VSCodeUserDir},
 		{&c.Sources.CopilotDir, def.Sources.CopilotDir},
+		{&c.Sources.CodexBarDir, def.Sources.CodexBarDir},
+		{&c.Sources.LimitsPath, def.Sources.LimitsPath},
 	} {
 		if *path.configured == "" {
 			*path.configured = path.fallback

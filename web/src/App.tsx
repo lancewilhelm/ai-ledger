@@ -8,6 +8,7 @@ import { Icon, type IconName } from './components/ui'
 import FilterBar from './components/FilterBar'
 import SessionInspector from './components/SessionInspector'
 import OverviewPage from './pages/Overview'
+import WrappedPage from './pages/Wrapped'
 import SessionsPage from './pages/Sessions'
 import SearchPage from './pages/Search'
 import DevicesPage from './pages/Devices'
@@ -15,6 +16,7 @@ import SettingsPage from './pages/Settings'
 
 const NAV: { view: View; label: string; icon: IconName }[] = [
   { view: 'overview', label: 'Overview', icon: 'grid' },
+  { view: 'wrapped', label: 'Wrapped', icon: 'sparkles' },
   { view: 'sessions', label: 'Sessions', icon: 'list' },
   { view: 'search', label: 'Search', icon: 'search' },
   { view: 'devices', label: 'Devices & Archive', icon: 'server' },
@@ -244,6 +246,7 @@ export default function App() {
           </header>
           <main className="content">
             {route.view === 'overview' && <OverviewPage />}
+            {route.view === 'wrapped' && <WrappedPage />}
             {route.view === 'sessions' && <SessionsPage />}
             {route.view === 'search' && <SearchPage />}
             {route.view === 'devices' && <DevicesPage />}

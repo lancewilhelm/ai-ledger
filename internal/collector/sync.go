@@ -66,6 +66,9 @@ func (s *Syncer) SyncOnce(ctx context.Context) (SyncStats, error) {
 	if s.state != nil && s.state.ResetIfServerMismatch(s.cfg.ServerURL) {
 		s.log.Info("collector server changed; resetting local sync cursors to reconcile with server", "server", s.cfg.ServerURL)
 	}
+	if !s.dryRun {
+		PollAgyQuota(ctx, s.cfg)
+	}
 	files, err := Discover(s.cfg)
 	if err != nil {
 		return stats, err
@@ -346,7 +349,20 @@ func (s *Syncer) syncSnapshotFile(ctx context.Context, f CandidateFile, progress
 
 	uploadPath := f.AbsPath
 	var cleanupDir string
-	if f.FileKind == protocol.FileKindSQLiteSnapshot {
+	if f.Source == protocol.SourceClaudeConfig {
+		if s.dryRun {
+			s.log.Info("[dry-run] would extract Claude quota snapshot", "source", f.Source, "path", f.RelPath)
+			return f.Size, true, nil
+		}
+		slimPath, err := CreateClaudeConfigQuotaSnapshot(f.AbsPath)
+		if err != nil {
+			// No cachedUsageUtilization in ~/.claude.json yet: skip silently.
+			return 0, false, nil
+		}
+		cleanupDir = filepath.Dir(slimPath)
+		defer os.RemoveAll(cleanupDir)
+		uploadPath = slimPath
+	} else if f.FileKind == protocol.FileKindSQLiteSnapshot {
 		if s.dryRun {
 			s.log.Info("[dry-run] would snapshot SQLite DB", "source", f.Source, "path", f.RelPath, "bytes", f.Size)
 			return f.Size, true, nil

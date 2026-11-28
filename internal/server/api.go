@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lancewilhelm/ai-ledger/internal/analytics"
 	"github.com/lancewilhelm/ai-ledger/internal/pricing"
 	"github.com/lancewilhelm/ai-ledger/internal/protocol"
 	"github.com/lancewilhelm/ai-ledger/internal/redact"
@@ -87,6 +88,84 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, ov)
+}
+
+func (s *Server) handleWrapped(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	f := parseQueryFilter(r)
+	tzOffset := parseIntParam(r, "tz_offset", 0)
+	maxJoyDays := parseIntParam(r, "days", 31)
+
+	// Pull slightly earlier events if a start time is set so concurrency lead-in spans are accurate
+	usageFilter := f
+	if usageFilter.From != nil {
+		t := usageFilter.From.Add(-20 * time.Minute)
+		usageFilter.From = &t
+	}
+
+	usage, err := s.store.ListUsageEventsForAnalytics(ctx, usageFilter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	allTime, err := s.store.GetAllTimeTotals(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	topTools, err := s.store.ListTopTools(ctx, f, 16)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	turnInputs, err := s.store.ListTurnInputs(ctx, f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	limitReadings, err := s.store.ListLimitReadings(ctx, nil, nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	limitEvents, err := s.store.ListLimitEvents(ctx, nil, nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	wrapped := analytics.BuildWrapped(
+		usage,
+		allTime,
+		topTools,
+		turnInputs,
+		limitReadings,
+		limitEvents,
+		analytics.WrappedOptions{
+			From:        f.From,
+			To:          f.To,
+			TZOffsetMin: tzOffset,
+			MaxJoyDays:  maxJoyDays,
+		},
+	)
+	writeJSON(w, http.StatusOK, wrapped)
+}
+
+func (s *Server) handleLimitsValue(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	f := parseQueryFilter(r)
+	usage, err := s.store.ListUsageEventsForAnalytics(ctx, f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	readings, err := s.store.ListLimitReadings(ctx, f.From, f.To)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	res := analytics.EstimateLimitValues(readings, usage)
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleTimeseries(w http.ResponseWriter, r *http.Request) {
@@ -247,8 +326,15 @@ func (s *Server) handleFilters(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleExportTraining(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	doRedact := q.Get("redact") != "false" && q.Get("redact") != "0"
+	stripNoise := q.Get("strip_noise") == "true" || q.Get("strip_noise") == "1"
+	shortenPaths := q.Get("shorten_paths") == "true" || q.Get("shorten_paths") == "1"
 	includeThinking := q.Get("thinking") != "false" && q.Get("thinking") != "0"
 	includeTools := q.Get("tools") != "false" && q.Get("tools") != "0"
+	cleanOpts := redact.Options{
+		RedactSecrets: doRedact,
+		StripNoise:    stripNoise,
+		ShortenPaths:  shortenPaths,
+	}
 
 	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="ai-ledger-training.jsonl"`)
@@ -267,9 +353,9 @@ func (s *Server) handleExportTraining(w http.ResponseWriter, r *http.Request) {
 		for _, m := range detail.Messages {
 			content := m.ContentText
 			thinking := m.ThinkingText
-			if doRedact {
-				content = redact.Text(content)
-				thinking = redact.Text(thinking)
+			if doRedact || stripNoise || shortenPaths {
+				content = redact.Clean(content, cleanOpts)
+				thinking = redact.Clean(thinking, cleanOpts)
 			}
 			item := map[string]any{
 				"role":    m.Role,
@@ -300,9 +386,9 @@ func (s *Server) handleExportTraining(w http.ResponseWriter, r *http.Request) {
 			for _, tc := range detail.ToolCalls {
 				inStr := tc.InputJSON
 				outStr := tc.OutputText
-				if doRedact {
-					inStr = redact.Text(inStr)
-					outStr = redact.Text(outStr)
+				if doRedact || stripNoise || shortenPaths {
+					inStr = redact.Clean(inStr, cleanOpts)
+					outStr = redact.Clean(outStr, cleanOpts)
 				}
 				tcs = append(tcs, map[string]any{
 					"tool_name": tc.ToolName,

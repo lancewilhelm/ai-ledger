@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,8 @@ type claudeLine struct {
 	ParentUUID         string          `json:"parentUuid"`
 	SessionID          string          `json:"sessionId"`
 	IsSidechain        bool            `json:"isSidechain"`
+	IsAPIErrorMessage  bool            `json:"isApiErrorMessage"`
+	APIErrorParams     json.RawMessage `json:"apiErrorParams"`
 	Timestamp          string          `json:"timestamp"`
 	CWD                string          `json:"cwd"`
 	GitBranch          string          `json:"gitBranch"`
@@ -105,10 +108,14 @@ func (r *Registry) parseClaude(ctx context.Context, in FileInput) (*store.Parsed
 	var messages []protocol.MessageRecord
 	var toolCalls []protocol.ToolCallRecord
 	var usageEvents []protocol.UsageEventRecord
+	var limitEvents []protocol.LimitEventRecord
 	modelCounts := make(map[string]int)
 
 	asstByKey := make(map[string]*mergedAssistant)
 	toolCallIdxByID := make(map[string]int)
+	apiReqStart := make(map[string]time.Time)
+	var lastInputTS time.Time
+	var lastModel string
 
 	sessionID := ""
 	ensureSessionID := func() string {
@@ -167,6 +174,11 @@ func (r *Registry) parseClaude(ctx context.Context, in FileInput) (*store.Parsed
 		}
 
 		switch cl.Type {
+		case "api-request":
+			if cl.RequestID != "" && !ts.IsZero() {
+				apiReqStart[cl.RequestID] = ts
+			}
+
 		case "custom-title":
 			if cl.CustomTitle != "" {
 				customTitle = cl.CustomTitle
@@ -179,6 +191,9 @@ func (r *Registry) parseClaude(ctx context.Context, in FileInput) (*store.Parsed
 			}
 
 		case "user":
+			if !ts.IsZero() {
+				lastInputTS = ts
+			}
 			var um struct {
 				Role    string          `json:"role"`
 				Content json.RawMessage `json:"content"`
@@ -241,6 +256,14 @@ func (r *Registry) parseClaude(ctx context.Context, in FileInput) (*store.Parsed
 				return nil
 			}
 			sid := ensureSessionID()
+			if cl.IsAPIErrorMessage {
+				if le, ok := extractClaudeLimitHit(cl, am, sid, in.DeviceID, in.FileID, ts, lastModel, lineNum); ok {
+					limitEvents = append(limitEvents, le)
+				}
+			}
+			if am.Model != "" {
+				lastModel = am.Model
+			}
 			callKey := cl.RequestID
 			if callKey == "" {
 				callKey = am.ID
@@ -347,10 +370,20 @@ func (r *Registry) parseClaude(ctx context.Context, in FileInput) (*store.Parsed
 					cw5 = u.CacheCreationInputTokens
 				}
 				rawUsageBytes, _ := json.Marshal(u)
-				cost := r.Pricing.EstimateCost(am.Model, u.InputTokens, u.CacheReadInputTokens, cw5, cw1, u.OutputTokens)
+				cost := r.Pricing.EstimateCostWithTier(am.Model, u.ServiceTier, u.InputTokens, u.CacheReadInputTokens, cw5, cw1, u.OutputTokens)
 				evTS := ts
 				if evTS.IsZero() {
 					evTS = startedAt
+				}
+				var waitMs int64
+				if reqTS, ok := apiReqStart[cl.RequestID]; ok && evTS.After(reqTS) {
+					waitMs = clampWaitMs(evTS.Sub(reqTS).Milliseconds())
+				} else if !lastInputTS.IsZero() && evTS.After(lastInputTS) {
+					waitMs = clampWaitMs(evTS.Sub(lastInputTS).Milliseconds())
+				}
+				thinkMs := cl.ThinkingDurationMs
+				if thinkMs < 0 || thinkMs > maxValidWaitMs {
+					thinkMs = 0
 				}
 				ev := protocol.UsageEventRecord{
 					ID:                 stableID("use", sid, callKey),
@@ -371,6 +404,8 @@ func (r *Registry) parseClaude(ctx context.Context, in FileInput) (*store.Parsed
 					Effort:             cl.Effort,
 					ServiceTier:        u.ServiceTier,
 					EstimatedCostUSD:   cost,
+					WaitMs:             waitMs,
+					ThinkMs:            thinkMs,
 					RawUsageJSON:       string(rawUsageBytes),
 				}
 				if ma.usageIdx < 0 {
@@ -379,8 +414,17 @@ func (r *Registry) parseClaude(ctx context.Context, in FileInput) (*store.Parsed
 				} else {
 					// Update with final block's usage (which has final output_tokens)
 					if ev.OutputTokens >= usageEvents[ma.usageIdx].OutputTokens {
+						if ev.ThinkMs == 0 && usageEvents[ma.usageIdx].ThinkMs > 0 {
+							ev.ThinkMs = usageEvents[ma.usageIdx].ThinkMs
+						}
+						if ev.WaitMs == 0 && usageEvents[ma.usageIdx].WaitMs > 0 {
+							ev.WaitMs = usageEvents[ma.usageIdx].WaitMs
+						}
 						usageEvents[ma.usageIdx] = ev
 					}
+				}
+				if !evTS.IsZero() {
+					lastInputTS = evTS
 				}
 			}
 		}
@@ -472,11 +516,99 @@ func (r *Registry) parseClaude(ctx context.Context, in FileInput) (*store.Parsed
 	}
 
 	return &store.ParsedFileBundle{
-		Sessions:  []protocol.SessionSummary{sess},
-		Messages:  messages,
-		ToolCalls: toolCalls,
-		Usage:     usageEvents,
+		Sessions:    []protocol.SessionSummary{sess},
+		Messages:    messages,
+		ToolCalls:   toolCalls,
+		Usage:       usageEvents,
+		LimitEvents: limitEvents,
 	}, nil
+}
+
+func extractClaudeLimitHit(cl claudeLine, am claudeAssistantMsg, sid, deviceID, fileID string, ts time.Time, fallbackModel string, lineNum int) (protocol.LimitEventRecord, bool) {
+	if ts.IsZero() {
+		return protocol.LimitEventRecord{}, false
+	}
+	model := am.Model
+	if model == "" {
+		model = fallbackModel
+	}
+	// Structured rate_limit_info (Claude Code v2.1.2+)
+	if len(cl.APIErrorParams) > 2 {
+		var params struct {
+			RateLimitInfo *struct {
+				RateLimitType string `json:"rateLimitType"`
+				Window        string `json:"window"`
+				ResetsAt      any    `json:"resetsAt"`
+				Status        string `json:"status"`
+			} `json:"rate_limit_info"`
+		}
+		if json.Unmarshal(cl.APIErrorParams, &params) == nil && params.RateLimitInfo != nil {
+			win := params.RateLimitInfo.RateLimitType
+			if win == "" {
+				win = params.RateLimitInfo.Window
+			}
+			kind := "hit"
+			if params.RateLimitInfo.Status == "allowed_warning" {
+				kind = "warning"
+			}
+			return protocol.LimitEventRecord{
+				ID:           stableID("le", sid, fmt.Sprintf("%d", lineNum)),
+				DeviceID:     deviceID,
+				SourceFileID: fileID,
+				SessionID:    sid,
+				Timestamp:    ts,
+				Provider:     "claude",
+				WindowName:   strings.ToLower(strings.TrimSpace(win)),
+				Kind:         kind,
+				ResetsAt:     parseAnyTimePtr(params.RateLimitInfo.ResetsAt),
+				Model:        model,
+				Harness:      protocol.SourceClaude,
+				Attempts:     1,
+				Source:       "claude-transcript",
+			}, true
+		}
+	}
+
+	// Text fallback for older Claude Code versions
+	text := extractClaudeToolResult(am.Content)
+	low := strings.ToLower(text)
+	if !strings.Contains(low, "hit your") && !strings.Contains(low, "usage limit reached") {
+		return protocol.LimitEventRecord{}, false
+	}
+	win := ""
+	switch {
+	case strings.Contains(low, "session limit") || strings.Contains(low, "5-hour"):
+		win = "five_hour"
+	case strings.Contains(low, "weekly limit"):
+		win = "seven_day"
+	case strings.Contains(low, "monthly"):
+		win = "monthly"
+	}
+	var resetsAt *time.Time
+	if idx := strings.Index(text, "Claude AI usage limit reached|"); idx >= 0 {
+		rest := strings.TrimSpace(text[idx+len("Claude AI usage limit reached|"):])
+		if fields := strings.Fields(rest); len(fields) > 0 {
+			if sec, err := strconv.ParseInt(fields[0], 10, 64); err == nil && sec > 0 {
+				t := time.Unix(sec, 0).UTC()
+				resetsAt = &t
+			}
+		}
+	}
+	return protocol.LimitEventRecord{
+		ID:           stableID("le", sid, fmt.Sprintf("%d", lineNum)),
+		DeviceID:     deviceID,
+		SourceFileID: fileID,
+		SessionID:    sid,
+		Timestamp:    ts,
+		Provider:     "claude",
+		WindowName:   win,
+		Kind:         "hit",
+		ResetsAt:     resetsAt,
+		Model:        model,
+		Harness:      protocol.SourceClaude,
+		Attempts:     1,
+		Source:       "claude-transcript",
+	}, true
 }
 
 func extractClaudeToolResult(raw json.RawMessage) string {

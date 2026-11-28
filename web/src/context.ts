@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react'
 import type { FilterOptions, Filters } from './types'
 
-export type View = 'overview' | 'sessions' | 'search' | 'devices' | 'settings'
+export type View = 'overview' | 'wrapped' | 'sessions' | 'search' | 'devices' | 'settings'
 
 export interface AppCtx {
   filters: Filters

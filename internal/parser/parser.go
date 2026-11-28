@@ -56,6 +56,14 @@ func (r *Registry) Parse(ctx context.Context, in FileInput) (*store.ParsedFileBu
 		return r.parseVSCodeChat(ctx, in)
 	case protocol.SourceCopilotCLI:
 		return r.parseCopilotCLI(ctx, in)
+	case protocol.SourceClaudeConfig:
+		return r.parseClaudeConfig(ctx, in)
+	case protocol.SourceLimits:
+		return r.parseLimitsFile(ctx, in)
+	case protocol.SourceAntigravityDB:
+		return r.parseAntigravityDB(ctx, in)
+	case protocol.SourceAntigravityLog:
+		return r.parseAntigravityLog(ctx, in)
 	case protocol.SourceRates:
 		// Hot-load pricing rates into the live calculator; no session rows produced.
 		if _, err := r.Pricing.LoadT3RatesFile(in.AbsPath); err != nil {

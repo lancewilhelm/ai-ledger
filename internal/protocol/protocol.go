@@ -13,15 +13,19 @@ const (
 
 // Source names for known AI harnesses/tools.
 const (
-	SourceCodex       = "codex"
-	SourceClaude      = "claude"
-	SourceAntigravity = "antigravity"
-	SourceT3          = "t3"
-	SourceHermes      = "hermes"
-	SourceZed         = "zed"
-	SourceVSCodeChat  = "vscode_chat"
-	SourceCopilotCLI  = "copilot_cli"
-	SourceRates       = "rates"
+	SourceCodex          = "codex"
+	SourceClaude         = "claude"
+	SourceAntigravity    = "antigravity"
+	SourceAntigravityDB  = "antigravity_db"
+	SourceAntigravityLog = "antigravity_log"
+	SourceT3             = "t3"
+	SourceHermes         = "hermes"
+	SourceZed            = "zed"
+	SourceVSCodeChat     = "vscode_chat"
+	SourceCopilotCLI     = "copilot_cli"
+	SourceRates          = "rates"
+	SourceClaudeConfig   = "claude_config"
+	SourceLimits         = "limits"
 )
 
 // IngestStatusResponse reports the server's current byte offset and hash for a file,
@@ -177,7 +181,44 @@ type UsageEventRecord struct {
 	Effort             string    `json:"effort,omitempty"`
 	ServiceTier        string    `json:"service_tier,omitempty"`
 	EstimatedCostUSD   float64   `json:"estimated_cost_usd"`
+	WaitMs             int64     `json:"wait_ms,omitempty"`
+	TTFTMs             int64     `json:"ttft_ms,omitempty"`
+	ThinkMs            int64     `json:"think_ms,omitempty"`
 	RawUsageJSON       string    `json:"raw_usage_json,omitempty"`
+}
+
+// LimitReadingRecord is a unified plan-limit utilization reading across providers and sources.
+type LimitReadingRecord struct {
+	ID           string     `json:"id"`
+	DeviceID     string     `json:"device_id"`
+	SourceFileID string     `json:"source_file_id,omitempty"`
+	SessionID    string     `json:"session_id,omitempty"`
+	Timestamp    time.Time  `json:"timestamp"`
+	Provider     string     `json:"provider"`
+	LimitID      string     `json:"limit_id,omitempty"`
+	WindowName   string     `json:"window_name"`
+	UsedPercent  float64    `json:"used_percent"`
+	ResetsAt     *time.Time `json:"resets_at,omitempty"`
+	PlanType     string     `json:"plan_type,omitempty"`
+	Source       string     `json:"source,omitempty"`
+}
+
+// LimitEventRecord captures moments a plan limit was hit, warned about, or reset.
+type LimitEventRecord struct {
+	ID           string     `json:"id"`
+	DeviceID     string     `json:"device_id"`
+	SourceFileID string     `json:"source_file_id,omitempty"`
+	SessionID    string     `json:"session_id,omitempty"`
+	Timestamp    time.Time  `json:"timestamp"`
+	Provider     string     `json:"provider"`
+	WindowName   string     `json:"window_name,omitempty"`
+	Kind         string     `json:"kind"` // hit | warning | reset
+	ResetsAt     *time.Time `json:"resets_at,omitempty"`
+	Model        string     `json:"model,omitempty"`
+	PlanType     string     `json:"plan_type,omitempty"`
+	Harness      string     `json:"harness,omitempty"`
+	Attempts     int        `json:"attempts"`
+	Source       string     `json:"source,omitempty"`
 }
 
 // RateLimitSnapshot captures provider quota/rate-limit telemetry when present (e.g. Codex).
@@ -224,6 +265,7 @@ type OverviewResponse struct {
 	ByModel      []BreakdownRow   `json:"by_model"`
 	ByDevice     []BreakdownRow   `json:"by_device"`
 	ByProject    []BreakdownRow   `json:"by_project"`
+	ByEffort     []BreakdownRow   `json:"by_effort,omitempty"`
 }
 
 type ArchiveSummary struct {
@@ -374,4 +416,197 @@ type PricingResponse struct {
 	ObservedModels []ModelRateView         `json:"observed_models"`
 	Catalog        []ModelRateView         `json:"catalog"`
 	Overrides      []PricingOverrideRecord `json:"overrides"`
+}
+
+// --- Wrapped & Subscription Value Types ---
+
+type LimitValueHits struct {
+	N            int      `json:"n"`
+	Of           int      `json:"of"`
+	HoursToReset *float64 `json:"hours_to_reset,omitempty"`
+	ResetEarly   int      `json:"reset_early,omitempty"`
+}
+
+type LimitValueModel struct {
+	Model     string  `json:"model"`
+	USDPerPct float64 `json:"usd_per_pct"`
+	Points    float64 `json:"points"`
+}
+
+type LimitValueMonth struct {
+	Month     string  `json:"month"`
+	USDPerPct float64 `json:"usd_per_pct"`
+	Points    float64 `json:"points"`
+}
+
+type LimitValueRow struct {
+	Provider      string             `json:"provider"`
+	Plan          string             `json:"plan"`
+	Window        string             `json:"window"`
+	Limit         string             `json:"limit"`
+	USDPerPct     *float64           `json:"usd_per_pct"`
+	FullWindowUSD *float64           `json:"full_window_usd,omitempty"`
+	PctMatched    float64            `json:"pct_matched"`
+	PctMoved      float64            `json:"pct_moved"`
+	CostMatched   float64            `json:"cost_matched"`
+	SetAside      map[string]float64 `json:"set_aside,omitempty"`
+	Intervals     int                `json:"intervals"`
+	CyclesUsed    int                `json:"cycles_used"`
+	Spread        []float64          `json:"spread,omitempty"`
+	Confidence    string             `json:"confidence"`
+	Why           string             `json:"why,omitempty"`
+	Hits          LimitValueHits     `json:"hits"`
+	Models        []LimitValueModel  `json:"models,omitempty"`
+	ModelsNote    string             `json:"models_note,omitempty"`
+	Months        []LimitValueMonth  `json:"months,omitempty"`
+	Period        []string           `json:"period,omitempty"`
+}
+
+type LimitValueResponse struct {
+	Rows  []LimitValueRow `json:"rows"`
+	Notes []string        `json:"notes,omitempty"`
+}
+
+type LimitHitSummary struct {
+	Provider string `json:"provider"`
+	Window   string `json:"window"`
+	Basis    string `json:"basis"` // logged | reading
+	Hits     int    `json:"hits"`
+	HitsWin  int    `json:"hits_in_window"`
+	Last     string `json:"last,omitempty"`
+}
+
+type WrappedTokens struct {
+	Input      int64 `json:"input"`
+	CacheRead  int64 `json:"cache_read"`
+	CacheWrite int64 `json:"cache_write"`
+	Output     int64 `json:"output"`
+	Reasoning  int64 `json:"reasoning"`
+	Total      int64 `json:"total"`
+}
+
+type WrappedPeak struct {
+	Agents int    `json:"agents"`
+	Day    string `json:"day,omitempty"`
+	Minute int    `json:"minute"`
+}
+
+type WrappedModelRow struct {
+	Model      string   `json:"model"`
+	Events     int64    `json:"events"`
+	Tokens     int64    `json:"tokens"`
+	Output     int64    `json:"output"`
+	Cost       float64  `json:"cost"`
+	CacheShare *float64 `json:"cache_share,omitempty"`
+}
+
+type WrappedHarnessRow struct {
+	Harness string  `json:"harness"`
+	Events  int64   `json:"events"`
+	Tokens  int64   `json:"tokens"`
+	Cost    float64 `json:"cost"`
+}
+
+type WrappedEffortRow struct {
+	Effort string  `json:"effort"`
+	Events int64   `json:"events"`
+	Cost   float64 `json:"cost"`
+}
+
+type WrappedModelEffortRow struct {
+	Model     string  `json:"model"`
+	Effort    string  `json:"effort"`
+	Events    int64   `json:"events"`
+	Cost      float64 `json:"cost"`
+	Output    int64   `json:"output"`
+	Reasoning int64   `json:"reasoning"`
+}
+
+type WrappedToolRow struct {
+	Tool   string `json:"tool"`
+	Calls  int64  `json:"calls"`
+	Errors int64  `json:"errors"`
+}
+
+type WrappedDayPoint struct {
+	Date   string  `json:"date"`
+	Label  string  `json:"label"`
+	Events int64   `json:"events"`
+	Tokens int64   `json:"tokens"`
+	Cost   float64 `json:"cost"`
+}
+
+type WrappedLatencyRow struct {
+	Model   string  `json:"model"`
+	Effort  string  `json:"effort"`
+	N       int     `json:"n"`
+	MedianS float64 `json:"median_s"`
+	P90S    float64 `json:"p90_s"`
+	MeanS   float64 `json:"mean_s"`
+}
+
+type WrappedTurnModelRow struct {
+	Model   string  `json:"model"`
+	N       int     `json:"n"`
+	MedianS float64 `json:"median_s"`
+	P90S    float64 `json:"p90_s"`
+	Hours   float64 `json:"hours"`
+}
+
+type WrappedTurnHist struct {
+	EdgesS []int `json:"edges_s"`
+	All    []int `json:"all"`
+}
+
+type WrappedTurns struct {
+	N          int                   `json:"n"`
+	MedianS    float64               `json:"median_s"`
+	P90S       float64               `json:"p90_s"`
+	TotalHours float64               `json:"total_hours"`
+	ByModel    []WrappedTurnModelRow `json:"by_model,omitempty"`
+	Hist       WrappedTurnHist       `json:"hist"`
+}
+
+type WrappedAllTime struct {
+	First    string  `json:"first,omitempty"`
+	Last     string  `json:"last,omitempty"`
+	Events   int64   `json:"events"`
+	Sessions int64   `json:"sessions"`
+	Tokens   int64   `json:"tokens"`
+	Cost     float64 `json:"cost"`
+}
+
+type WrappedResponse struct {
+	Start         string                  `json:"start"`
+	End           string                  `json:"end"`
+	WindowDays    int                     `json:"window_days"`
+	Days          []string                `json:"days"`
+	ActiveDays    int                     `json:"active_days"`
+	LongestStreak int                     `json:"longest_streak"`
+	Joy           [][]float64             `json:"joy"`
+	Peak          WrappedPeak             `json:"peak"`
+	DailyPeak     []float64               `json:"daily_peak"`
+	AvgDailyPeak  float64                 `json:"avg_daily_peak"`
+	Events        int64                   `json:"events"`
+	Sessions      int64                   `json:"sessions"`
+	Devices       int                     `json:"devices"`
+	ToolCalls     int64                   `json:"tool_calls"`
+	ModelSwitches int                     `json:"model_switches"`
+	Tokens        WrappedTokens           `json:"tokens"`
+	Cost          float64                 `json:"cost"`
+	CacheShare    *float64                `json:"cache_share,omitempty"`
+	SubShare      *float64                `json:"sub_share,omitempty"`
+	Hours         []int64                 `json:"hours"`
+	Weekdays      []int64                 `json:"weekdays"`
+	Daily         []WrappedDayPoint       `json:"daily"`
+	ByModel       []WrappedModelRow       `json:"by_model"`
+	ByHarness     []WrappedHarnessRow     `json:"by_harness"`
+	ByEffort      []WrappedEffortRow      `json:"by_effort"`
+	ByModelEffort []WrappedModelEffortRow `json:"by_model_effort"`
+	TopTools      []WrappedToolRow        `json:"top_tools"`
+	Latency       []WrappedLatencyRow     `json:"latency,omitempty"`
+	Turns         *WrappedTurns           `json:"turns,omitempty"`
+	LimitsValue   *LimitValueResponse     `json:"limits_value,omitempty"`
+	LimitHits     []LimitHitSummary       `json:"limit_hits,omitempty"`
+	AllTime       WrappedAllTime          `json:"all_time"`
 }

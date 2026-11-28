@@ -30,6 +30,8 @@ func main() {
 		runDaemon(os.Args[2:])
 	case "status":
 		runStatus(os.Args[2:])
+	case "statusline":
+		runStatusline(os.Args[2:])
 	case "update":
 		runUpdate(os.Args[2:])
 	case "version":
@@ -51,6 +53,7 @@ Usage:
   ai-ledger-collector sync [--config <path>] [--dry-run] [-v|--verbose]
   ai-ledger-collector daemon [--config <path>] [--interval 3m] [-v|--verbose]
   ai-ledger-collector status [--config <path>]
+  ai-ledger-collector statusline [--install | --uninstall] [--config <path>]
   ai-ledger-collector update [--check] [--force] [--version <tag>] [--no-restart]
   ai-ledger-collector version
 `)
@@ -223,6 +226,39 @@ func runStatus(args []string) {
 	for src, cnt := range counts {
 		fmt.Printf("  %-14s %4d files  %8.2f MB  (%d up-to-date)\n", src, cnt, float64(bytesBySource[src])/(1024*1024), syncedBySource[src])
 	}
+}
+
+func runStatusline(args []string) {
+	fs := flag.NewFlagSet("statusline", flag.ExitOnError)
+	cfgPath := fs.String("config", collector.DefaultConfigPath(), "config file path")
+	install := fs.Bool("install", false, "install Claude Code statusLine hook in ~/.claude/settings.json")
+	uninstall := fs.Bool("uninstall", false, "restore previous Claude Code statusLine in ~/.claude/settings.json")
+	_ = fs.Parse(args)
+
+	cfg, err := collector.LoadConfig(*cfgPath)
+	if err != nil {
+		cfg = collector.DefaultConfig()
+	}
+	if *install {
+		path, err := collector.InstallClaudeStatusline(cfg, *cfgPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "install statusline hook: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Installed Claude Code statusLine hook in %s\n", path)
+		fmt.Printf("Rate-limit readings will be appended to %s and synced automatically.\n", cfg.Sources.LimitsPath)
+		return
+	}
+	if *uninstall {
+		path, err := collector.UninstallClaudeStatusline(cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "uninstall statusline hook: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Restored previous statusLine in %s\n", path)
+		return
+	}
+	os.Exit(collector.RunClaudeStatusline(cfg, os.Stdin, os.Stdout))
 }
 
 func runUpdate(args []string) {

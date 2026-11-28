@@ -194,6 +194,7 @@ export interface OverviewResponse {
   by_model: BreakdownRow[] | null
   by_device: BreakdownRow[] | null
   by_project: BreakdownRow[] | null
+  by_effort?: BreakdownRow[] | null
 }
 
 export interface TimeseriesPoint {
@@ -300,4 +301,116 @@ export interface PricingResponse {
   observed_models: ModelRateView[]
   catalog: ModelRateView[]
   overrides: PricingOverrideRecord[]
+}
+
+export interface LimitValueHits {
+  n: number
+  of: number
+  hours_to_reset?: number
+  reset_early?: number
+}
+
+export interface LimitValueModel {
+  model: string
+  usd_per_pct: number
+  points: number
+}
+
+export interface LimitValueMonth {
+  month: string
+  usd_per_pct: number
+  points: number
+}
+
+export interface LimitValueRow {
+  provider: string
+  plan: string
+  window: string
+  limit: string
+  usd_per_pct: number | null
+  full_window_usd?: number
+  pct_matched: number
+  pct_moved: number
+  cost_matched: number
+  set_aside?: Record<string, number>
+  intervals: number
+  cycles_used: number
+  spread?: number[]
+  confidence: 'high' | 'medium' | 'low' | 'none' | string
+  why?: string
+  hits: LimitValueHits
+  models?: LimitValueModel[]
+  models_note?: string
+  months?: LimitValueMonth[]
+  period?: string[]
+}
+
+export interface LimitValueResponse {
+  rows: LimitValueRow[]
+  notes?: string[]
+}
+
+export interface LimitHitSummary {
+  provider: string
+  window: string
+  basis: 'logged' | 'reading' | string
+  hits: number
+  hits_in_window: number
+  last?: string
+}
+
+export interface WrappedResponse {
+  start: string
+  end: string
+  window_days: number
+  days: string[]
+  active_days: number
+  longest_streak: number
+  joy: number[][]
+  peak: { agents: number; day?: string; minute: number }
+  daily_peak: number[]
+  avg_daily_peak: number
+  events: number
+  sessions: number
+  devices: number
+  tool_calls: number
+  model_switches: number
+  tokens: {
+    input: number
+    cache_read: number
+    cache_write: number
+    output: number
+    reasoning: number
+    total: number
+  }
+  cost: number
+  cache_share?: number
+  sub_share?: number
+  hours: number[]
+  weekdays: number[]
+  daily: { date: string; label: string; events: number; tokens: number; cost: number }[]
+  by_model: { model: string; events: number; tokens: number; output: number; cost: number; cache_share?: number }[]
+  by_harness: { harness: string; events: number; tokens: number; cost: number }[]
+  by_effort: { effort: string; events: number; cost: number }[]
+  by_model_effort: { model: string; effort: string; events: number; cost: number; output: number; reasoning: number }[]
+  top_tools: { tool: string; calls: number; errors: number }[]
+  latency?: { model: string; effort: string; n: number; median_s: number; p90_s: number; mean_s: number }[]
+  turns?: {
+    n: number
+    median_s: number
+    p90_s: number
+    total_hours: number
+    by_model?: { model: string; n: number; median_s: number; p90_s: number; hours: number }[]
+    hist: { edges_s: number[]; all: number[] }
+  }
+  limits_value?: LimitValueResponse
+  limit_hits?: LimitHitSummary[]
+  all_time: {
+    first?: string
+    last?: string
+    events: number
+    sessions: number
+    tokens: number
+    cost: number
+  }
 }

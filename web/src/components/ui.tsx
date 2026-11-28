@@ -200,6 +200,7 @@ export type IconName =
   | 'grid' | 'list' | 'search' | 'server' | 'refresh' | 'sun' | 'moon' | 'x' | 'copy' | 'check' | 'download' | 'alert'
   | 'inbox' | 'chevron-left' | 'chevron-right' | 'chevron-down' | 'plus' | 'trash' | 'tool' | 'brain' | 'user' | 'bot'
   | 'key' | 'filter' | 'zap' | 'database' | 'coins' | 'percent' | 'activity' | 'terminal' | 'sliders' | 'edit' | 'rotate-ccw'
+  | 'sparkles' | 'share'
 
 const PATHS: Record<IconName, ReactNode> = {
   grid: <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></>,
@@ -235,6 +236,8 @@ const PATHS: Record<IconName, ReactNode> = {
   sliders: <><line x1="4" y1="6" x2="20" y2="6" /><line x1="4" y1="12" x2="20" y2="12" /><line x1="4" y1="18" x2="20" y2="18" /><circle cx="9" cy="6" r="2" fill="var(--bg-elev)" /><circle cx="15" cy="12" r="2" fill="var(--bg-elev)" /><circle cx="10" cy="18" r="2" fill="var(--bg-elev)" /></>,
   edit: <><path d="M12 20h9" /><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" /></>,
   'rotate-ccw': <><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /></>,
+  sparkles: <><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z" /></>,
+  share: <><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" /><polyline points="16 6 12 2 8 6" /><line x1="12" y1="2" x2="12" y2="15" /></>,
 }
 
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {

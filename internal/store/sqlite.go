@@ -432,6 +432,12 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 	`, fileID, string(sessionIDsJSON)); err != nil {
 		return fmt.Errorf("clear sessions: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM limit_readings WHERE source_file_id = ?`, fileID); err != nil {
+		return fmt.Errorf("clear limit readings: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM limit_events WHERE source_file_id = ?`, fileID); err != nil {
+		return fmt.Errorf("clear limit events: %w", err)
+	}
 
 	// Upsert T3 thread links if any
 	if len(bundle.T3Links) > 0 {
@@ -630,6 +636,14 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 		if err != nil {
 			return err
 		}
+		stmtTiming, err := tx.PrepareContext(ctx, `
+			INSERT OR REPLACE INTO usage_event_timing (usage_event_id, wait_ms, ttft_ms, think_ms)
+			VALUES (?, ?, ?, ?)
+		`)
+		if err != nil {
+			stmtUsage.Close()
+			return err
+		}
 		for _, u := range bundle.Usage {
 			ts := u.Timestamp
 			if ts.IsZero() {
@@ -642,10 +656,19 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 				u.ContextWindow, u.Effort, u.ServiceTier, u.EstimatedCostUSD, u.RawUsageJSON,
 			); err != nil {
 				stmtUsage.Close()
+				stmtTiming.Close()
 				return fmt.Errorf("insert usage %s: %w", u.ID, err)
+			}
+			if u.WaitMs > 0 || u.TTFTMs > 0 || u.ThinkMs > 0 {
+				if _, err := stmtTiming.ExecContext(ctx, u.ID, u.WaitMs, u.TTFTMs, u.ThinkMs); err != nil {
+					stmtUsage.Close()
+					stmtTiming.Close()
+					return fmt.Errorf("insert usage timing %s: %w", u.ID, err)
+				}
 			}
 		}
 		stmtUsage.Close()
+		stmtTiming.Close()
 	}
 
 	if len(bundle.RateLimits) > 0 {
@@ -675,6 +698,62 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 			}
 		}
 		stmtRL.Close()
+	}
+
+	if len(bundle.LimitReadings) > 0 {
+		stmtLR, err := tx.PrepareContext(ctx, `
+			INSERT OR REPLACE INTO limit_readings (
+				id, device_id, source_file_id, session_id, timestamp, provider,
+				limit_id, window_name, used_percent, resets_at, plan_type, source
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		if err != nil {
+			return err
+		}
+		for _, lr := range bundle.LimitReadings {
+			sfid := lr.SourceFileID
+			if sfid == "" {
+				sfid = fileID
+			}
+			if _, err := stmtLR.ExecContext(ctx,
+				lr.ID, lr.DeviceID, sfid, lr.SessionID, formatTime(lr.Timestamp), lr.Provider,
+				lr.LimitID, lr.WindowName, lr.UsedPercent, formatTimePtr(lr.ResetsAt), lr.PlanType, lr.Source,
+			); err != nil {
+				stmtLR.Close()
+				return fmt.Errorf("insert limit reading %s: %w", lr.ID, err)
+			}
+		}
+		stmtLR.Close()
+	}
+
+	if len(bundle.LimitEvents) > 0 {
+		stmtLE, err := tx.PrepareContext(ctx, `
+			INSERT OR REPLACE INTO limit_events (
+				id, device_id, source_file_id, session_id, timestamp, provider,
+				window_name, kind, resets_at, model, plan_type, harness, attempts, source
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		if err != nil {
+			return err
+		}
+		for _, le := range bundle.LimitEvents {
+			sfid := le.SourceFileID
+			if sfid == "" {
+				sfid = fileID
+			}
+			attempts := le.Attempts
+			if attempts <= 0 {
+				attempts = 1
+			}
+			if _, err := stmtLE.ExecContext(ctx,
+				le.ID, le.DeviceID, sfid, le.SessionID, formatTime(le.Timestamp), le.Provider,
+				le.WindowName, le.Kind, formatTimePtr(le.ResetsAt), le.Model, le.PlanType, le.Harness, attempts, le.Source,
+			); err != nil {
+				stmtLE.Close()
+				return fmt.Errorf("insert limit event %s: %w", le.ID, err)
+			}
+		}
+		stmtLE.Close()
 	}
 
 	if _, err := tx.ExecContext(ctx, `
@@ -859,6 +938,10 @@ func (s *SQLiteStore) GetOverview(ctx context.Context, f QueryFilter) (*protocol
 	if err != nil {
 		return nil, err
 	}
+	byEffort, err := s.GetBreakdown(ctx, f, "effort")
+	if err != nil {
+		return nil, err
+	}
 	if len(byModel) > 12 {
 		byModel = byModel[:12]
 	}
@@ -873,6 +956,7 @@ func (s *SQLiteStore) GetOverview(ctx context.Context, f QueryFilter) (*protocol
 		ByModel:   byModel,
 		ByDevice:  byDevice,
 		ByProject: byProject,
+		ByEffort:  byEffort,
 	}, nil
 }
 
@@ -886,6 +970,8 @@ func (s *SQLiteStore) GetBreakdown(ctx context.Context, f QueryFilter, by string
 		keyExpr, labelExpr = "u.device_id", "d.name"
 	case "project":
 		keyExpr, labelExpr = "COALESCE(NULLIF(s.project_name, ''), '(no project)')", "COALESCE(NULLIF(s.project_name, ''), '(no project)')"
+	case "effort":
+		keyExpr, labelExpr = "COALESCE(NULLIF(u.effort, ''), 'not logged')", "COALESCE(NULLIF(u.effort, ''), 'not logged')"
 	default:
 		keyExpr, labelExpr = "u.harness", "u.harness"
 		includeSessions = true
@@ -1222,11 +1308,14 @@ func (s *SQLiteStore) GetSessionDetail(ctx context.Context, sessionID string) (*
 	}
 
 	uRows, err := s.db.QueryContext(ctx, `
-		SELECT id, session_id, device_id, harness, model, request_id, timestamp,
-		       input_tokens, cached_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
-		       output_tokens, reasoning_tokens, web_search_requests, web_fetch_requests,
-		       context_window, effort, service_tier, estimated_cost_usd, raw_usage_json
-		FROM usage_events WHERE session_id = ? ORDER BY timestamp ASC
+		SELECT u.id, u.session_id, u.device_id, u.harness, u.model, u.request_id, u.timestamp,
+		       u.input_tokens, u.cached_input_tokens, u.cache_write_5m_tokens, u.cache_write_1h_tokens,
+		       u.output_tokens, u.reasoning_tokens, u.web_search_requests, u.web_fetch_requests,
+		       u.context_window, u.effort, u.service_tier, u.estimated_cost_usd,
+		       COALESCE(t.wait_ms, 0), COALESCE(t.ttft_ms, 0), COALESCE(t.think_ms, 0), u.raw_usage_json
+		FROM usage_events u
+		LEFT JOIN usage_event_timing t ON t.usage_event_id = u.id
+		WHERE u.session_id = ? ORDER BY u.timestamp ASC
 	`, sessionID)
 	if err != nil {
 		return nil, err
@@ -1239,7 +1328,7 @@ func (s *SQLiteStore) GetSessionDetail(ctx context.Context, sessionID string) (*
 			&u.ID, &u.SessionID, &u.DeviceID, &u.Harness, &u.Model, &u.RequestID, &ts,
 			&u.InputTokens, &u.CachedInputTokens, &u.CacheWrite5mTokens, &u.CacheWrite1hTokens,
 			&u.OutputTokens, &u.ReasoningTokens, &u.WebSearchRequests, &u.WebFetchRequests,
-			&u.ContextWindow, &u.Effort, &u.ServiceTier, &u.EstimatedCostUSD, &u.RawUsageJSON,
+			&u.ContextWindow, &u.Effort, &u.ServiceTier, &u.EstimatedCostUSD, &u.WaitMs, &u.TTFTMs, &u.ThinkMs, &u.RawUsageJSON,
 		); err != nil {
 			return nil, err
 		}
@@ -1546,7 +1635,7 @@ func (s *SQLiteStore) ListObservedModels(ctx context.Context) ([]protocol.Observ
 
 func (s *SQLiteStore) RecalculateCosts(
 	ctx context.Context,
-	estimateFn func(harness, model string, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64, currentCost float64) (float64, bool),
+	estimateFn func(harness, model, serviceTier string, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64, currentCost float64) (float64, bool),
 ) (int64, int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1563,7 +1652,7 @@ func (s *SQLiteStore) RecalculateCosts(
 	var updates []pendingUpdate
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, harness, model, input_tokens, cached_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens, output_tokens, estimated_cost_usd
+		SELECT id, harness, model, service_tier, input_tokens, cached_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens, output_tokens, estimated_cost_usd
 		FROM usage_events
 	`)
 	if err != nil {
@@ -1571,15 +1660,15 @@ func (s *SQLiteStore) RecalculateCosts(
 	}
 	for rows.Next() {
 		var (
-			id, harness, model             string
-			inT, crT, cw5T, cw1T, outT     int64
-			curCost                        float64
+			id, harness, model, tier   string
+			inT, crT, cw5T, cw1T, outT int64
+			curCost                    float64
 		)
-		if err := rows.Scan(&id, &harness, &model, &inT, &crT, &cw5T, &cw1T, &outT, &curCost); err != nil {
+		if err := rows.Scan(&id, &harness, &model, &tier, &inT, &crT, &cw5T, &cw1T, &outT, &curCost); err != nil {
 			rows.Close()
 			return 0, 0, err
 		}
-		newCost, shouldUpdate := estimateFn(harness, model, inT, crT, cw5T, cw1T, outT, curCost)
+		newCost, shouldUpdate := estimateFn(harness, model, tier, inT, crT, cw5T, cw1T, outT, curCost)
 		if shouldUpdate && newCost != curCost {
 			updates = append(updates, pendingUpdate{id: id, newCost: newCost})
 		}
@@ -1621,4 +1710,408 @@ func (s *SQLiteStore) RecalculateCosts(
 		return 0, 0, err
 	}
 	return updatedEvents, updatedSessions, nil
+}
+
+// --- Wrapped & Limit Analytics Queries ---
+
+func (s *SQLiteStore) ListUsageEventsForAnalytics(ctx context.Context, f QueryFilter) ([]AnalyticsUsageRow, error) {
+	whereU, argsU := buildUsageWhere(f)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT
+			u.id, u.session_id, u.device_id, u.harness, u.model, u.effort, u.service_tier,
+			s.is_sidechain, u.timestamp,
+			u.input_tokens, u.cached_input_tokens, u.cache_write_5m_tokens, u.cache_write_1h_tokens,
+			u.output_tokens, u.reasoning_tokens, u.estimated_cost_usd,
+			COALESCE(t.wait_ms, 0), COALESCE(t.ttft_ms, 0), COALESCE(t.think_ms, 0)
+		FROM usage_events u
+		JOIN sessions s ON s.id = u.session_id
+		JOIN devices d ON d.id = u.device_id
+		LEFT JOIN usage_event_timing t ON t.usage_event_id = u.id
+	`+whereU+` ORDER BY u.timestamp ASC`, argsU...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AnalyticsUsageRow
+	for rows.Next() {
+		var r AnalyticsUsageRow
+		var isSide int
+		var ts string
+		if err := rows.Scan(
+			&r.ID, &r.SessionID, &r.DeviceID, &r.Harness, &r.Model, &r.Effort, &r.ServiceTier,
+			&isSide, &ts,
+			&r.InputTokens, &r.CachedInputTokens, &r.CacheWrite5mTokens, &r.CacheWrite1hTokens,
+			&r.OutputTokens, &r.ReasoningTokens, &r.EstimatedCostUSD,
+			&r.WaitMs, &r.TTFTMs, &r.ThinkMs,
+		); err != nil {
+			return nil, err
+		}
+		r.IsSidechain = isSide != 0
+		r.Timestamp = parseTimeStr(ts)
+		if !r.Timestamp.IsZero() {
+			out = append(out, r)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) GetAllTimeTotals(ctx context.Context) (AnalyticsAllTime, error) {
+	var out AnalyticsAllTime
+	var firstStr, lastStr sql.NullString
+	err := s.db.QueryRowContext(ctx, `
+		SELECT
+			MIN(timestamp), MAX(timestamp),
+			COUNT(*),
+			COUNT(DISTINCT session_id),
+			COALESCE(SUM(input_tokens + cached_input_tokens + cache_write_5m_tokens + cache_write_1h_tokens + output_tokens), 0),
+			COALESCE(SUM(estimated_cost_usd), 0)
+		FROM usage_events
+	`).Scan(&firstStr, &lastStr, &out.Events, &out.Sessions, &out.Tokens, &out.Cost)
+	if err != nil {
+		return out, err
+	}
+	out.First = parseNullTime(firstStr)
+	out.Last = parseNullTime(lastStr)
+	return out, nil
+}
+
+func (s *SQLiteStore) ListTopTools(ctx context.Context, f QueryFilter, limit int) ([]protocol.WrappedToolRow, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 16
+	}
+	var conds []string
+	var args []any
+	if f.From != nil {
+		conds = append(conds, "COALESCE(tc.timestamp, s.started_at) >= ?")
+		args = append(args, formatTime(*f.From))
+	}
+	if f.To != nil {
+		conds = append(conds, "COALESCE(tc.timestamp, s.started_at) <= ?")
+		args = append(args, formatTime(*f.To))
+	}
+	if f.Device != "" {
+		conds = append(conds, "(s.device_id = ? OR d.name = ?)")
+		args = append(args, f.Device, f.Device)
+	}
+	if f.Harness != "" {
+		conds = append(conds, "s.harness = ?")
+		args = append(args, f.Harness)
+	}
+	if f.Model != "" {
+		conds = append(conds, "s.model_primary = ?")
+		args = append(args, f.Model)
+	}
+	if f.Project != "" {
+		conds = append(conds, "s.project_name = ?")
+		args = append(args, f.Project)
+	}
+	whereSQL := ""
+	if len(conds) > 0 {
+		whereSQL = " WHERE " + strings.Join(conds, " AND ")
+	}
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT
+			COALESCE(NULLIF(tc.tool_name, ''), 'unknown') AS tool,
+			COUNT(*) AS calls,
+			COALESCE(SUM(tc.is_error), 0) AS errs
+		FROM tool_calls tc
+		JOIN sessions s ON s.id = tc.session_id
+		JOIN devices d ON d.id = s.device_id
+	`+whereSQL+`
+		GROUP BY tool
+		ORDER BY calls DESC, tool ASC
+		LIMIT ?
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.WrappedToolRow
+	for rows.Next() {
+		var r protocol.WrappedToolRow
+		if err := rows.Scan(&r.Tool, &r.Calls, &r.Errors); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ListTurnInputs(ctx context.Context, f QueryFilter) ([]AnalyticsTurnInput, error) {
+	var conds []string
+	var args []any
+	conds = append(conds, "m.timestamp IS NOT NULL AND m.timestamp != ''")
+	conds = append(conds, "m.role IN ('user', 'assistant')")
+	if f.From != nil {
+		conds = append(conds, "m.timestamp >= ?")
+		args = append(args, formatTime(*f.From))
+	}
+	if f.To != nil {
+		conds = append(conds, "m.timestamp <= ?")
+		args = append(args, formatTime(*f.To))
+	}
+	if f.Device != "" {
+		conds = append(conds, "(s.device_id = ? OR d.name = ?)")
+		args = append(args, f.Device, f.Device)
+	}
+	if f.Harness != "" {
+		conds = append(conds, "s.harness = ?")
+		args = append(args, f.Harness)
+	}
+	if f.Model != "" {
+		conds = append(conds, "COALESCE(NULLIF(m.model, ''), s.model_primary) = ?")
+		args = append(args, f.Model)
+	}
+	if f.Project != "" {
+		conds = append(conds, "s.project_name = ?")
+		args = append(args, f.Project)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT m.session_id, m.role, COALESCE(NULLIF(m.model, ''), s.model_primary), m.timestamp
+		FROM messages m
+		JOIN sessions s ON s.id = m.session_id
+		JOIN devices d ON d.id = s.device_id
+		WHERE `+strings.Join(conds, " AND ")+`
+		ORDER BY m.session_id ASC, m.ordinal ASC
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AnalyticsTurnInput
+	for rows.Next() {
+		var r AnalyticsTurnInput
+		var ts string
+		if err := rows.Scan(&r.SessionID, &r.Role, &r.Model, &ts); err != nil {
+			return nil, err
+		}
+		r.Timestamp = parseTimeStr(ts)
+		if !r.Timestamp.IsZero() {
+			out = append(out, r)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ListLimitReadings(ctx context.Context, from, to *time.Time) ([]protocol.LimitReadingRecord, error) {
+	var conds []string
+	var args []any
+	if from != nil {
+		conds = append(conds, "timestamp >= ?")
+		args = append(args, formatTime(*from))
+	}
+	if to != nil {
+		conds = append(conds, "timestamp <= ?")
+		args = append(args, formatTime(*to))
+	}
+	whereSQL := ""
+	if len(conds) > 0 {
+		whereSQL = " WHERE " + strings.Join(conds, " AND ")
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, device_id, source_file_id, session_id, timestamp, provider,
+		       limit_id, window_name, used_percent, resets_at, plan_type, source
+		FROM limit_readings`+whereSQL+` ORDER BY timestamp ASC
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.LimitReadingRecord
+	seenCodexSessions := make(map[string]bool)
+	for rows.Next() {
+		var r protocol.LimitReadingRecord
+		var ts string
+		var resets sql.NullString
+		if err := rows.Scan(
+			&r.ID, &r.DeviceID, &r.SourceFileID, &r.SessionID, &ts, &r.Provider,
+			&r.LimitID, &r.WindowName, &r.UsedPercent, &resets, &r.PlanType, &r.Source,
+		); err != nil {
+			return nil, err
+		}
+		r.Timestamp = parseTimeStr(ts)
+		r.ResetsAt = parseNullTime(resets)
+		if !r.Timestamp.IsZero() {
+			out = append(out, r)
+			if r.Provider == "codex" && r.SessionID != "" {
+				seenCodexSessions[r.SessionID] = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Also project legacy rate_limit_snapshots (e.g., Codex sessions indexed before migration v3)
+	// so Subscription Value works immediately without requiring a full archive reparse.
+	legacyRows, err := s.db.QueryContext(ctx, `
+		SELECT id, device_id, harness, session_id, timestamp, limit_id, plan_type,
+		       primary_used_pct, secondary_used_pct, raw_json
+		FROM rate_limit_snapshots`+whereSQL+` ORDER BY timestamp ASC
+	`, args...)
+	if err != nil {
+		return out, nil
+	}
+	defer legacyRows.Close()
+
+	for legacyRows.Next() {
+		var (
+			id, devID, harness, sessID, tsStr, limitID, planType, rawJSON string
+			p1, p2                                                        sql.NullFloat64
+		)
+		if err := legacyRows.Scan(&id, &devID, &harness, &sessID, &tsStr, &limitID, &planType, &p1, &p2, &rawJSON); err != nil {
+			continue
+		}
+		if seenCodexSessions[sessID] {
+			continue
+		}
+		ts := parseTimeStr(tsStr)
+		if ts.IsZero() {
+			continue
+		}
+		lid := strings.ToLower(strings.TrimSpace(limitID))
+		if lid == "" {
+			lid = "codex"
+		}
+		var parsedRaw struct {
+			Primary *struct {
+				UsedPercent       float64 `json:"used_percent"`
+				WindowMinutes     int     `json:"window_minutes"`
+				WindowDurationMin int     `json:"window_duration_mins"`
+				ResetsAt          any     `json:"resets_at"`
+			} `json:"primary"`
+			Secondary *struct {
+				UsedPercent       float64 `json:"used_percent"`
+				WindowMinutes     int     `json:"window_minutes"`
+				WindowDurationMin int     `json:"window_duration_mins"`
+				ResetsAt          any     `json:"resets_at"`
+			} `json:"secondary"`
+		}
+		_ = json.Unmarshal([]byte(rawJSON), &parsedRaw)
+
+		if p1.Valid {
+			mins := 300
+			var resets *time.Time
+			if parsedRaw.Primary != nil {
+				if parsedRaw.Primary.WindowMinutes > 0 {
+					mins = parsedRaw.Primary.WindowMinutes
+				} else if parsedRaw.Primary.WindowDurationMin > 0 {
+					mins = parsedRaw.Primary.WindowDurationMin
+				}
+				resets = parseAnyEpochOrISO(parsedRaw.Primary.ResetsAt)
+			}
+			out = append(out, protocol.LimitReadingRecord{
+				ID:          id + ":p",
+				DeviceID:    devID,
+				SessionID:   sessID,
+				Timestamp:   ts,
+				Provider:    "codex",
+				LimitID:     lid,
+				WindowName:  fmt.Sprintf("%s:%dm", lid, mins),
+				UsedPercent: p1.Float64,
+				ResetsAt:    resets,
+				PlanType:    strings.ToLower(strings.TrimSpace(planType)),
+				Source:      "codex-rollout",
+			})
+		}
+		if p2.Valid {
+			mins := 10080
+			var resets *time.Time
+			if parsedRaw.Secondary != nil {
+				if parsedRaw.Secondary.WindowMinutes > 0 {
+					mins = parsedRaw.Secondary.WindowMinutes
+				} else if parsedRaw.Secondary.WindowDurationMin > 0 {
+					mins = parsedRaw.Secondary.WindowDurationMin
+				}
+				resets = parseAnyEpochOrISO(parsedRaw.Secondary.ResetsAt)
+			}
+			out = append(out, protocol.LimitReadingRecord{
+				ID:          id + ":s",
+				DeviceID:    devID,
+				SessionID:   sessID,
+				Timestamp:   ts,
+				Provider:    "codex",
+				LimitID:     lid,
+				WindowName:  fmt.Sprintf("%s:%dm", lid, mins),
+				UsedPercent: p2.Float64,
+				ResetsAt:    resets,
+				PlanType:    strings.ToLower(strings.TrimSpace(planType)),
+				Source:      "codex-rollout",
+			})
+		}
+	}
+	return out, nil
+}
+
+func parseAnyEpochOrISO(v any) *time.Time {
+	switch x := v.(type) {
+	case float64:
+		if x <= 0 {
+			return nil
+		}
+		if x > 1e14 {
+			x /= 1e6
+		} else if x > 1e11 {
+			x /= 1e3
+		}
+		t := time.Unix(int64(x), 0).UTC()
+		return &t
+	case string:
+		t := parseTimeStr(x)
+		if !t.IsZero() {
+			return &t
+		}
+	}
+	return nil
+}
+
+func (s *SQLiteStore) ListLimitEvents(ctx context.Context, from, to *time.Time) ([]protocol.LimitEventRecord, error) {
+	var conds []string
+	var args []any
+	if from != nil {
+		conds = append(conds, "timestamp >= ?")
+		args = append(args, formatTime(*from))
+	}
+	if to != nil {
+		conds = append(conds, "timestamp <= ?")
+		args = append(args, formatTime(*to))
+	}
+	whereSQL := ""
+	if len(conds) > 0 {
+		whereSQL = " WHERE " + strings.Join(conds, " AND ")
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, device_id, source_file_id, session_id, timestamp, provider,
+		       window_name, kind, resets_at, model, plan_type, harness, attempts, source
+		FROM limit_events`+whereSQL+` ORDER BY timestamp ASC
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.LimitEventRecord
+	for rows.Next() {
+		var r protocol.LimitEventRecord
+		var ts string
+		var resets sql.NullString
+		if err := rows.Scan(
+			&r.ID, &r.DeviceID, &r.SourceFileID, &r.SessionID, &ts, &r.Provider,
+			&r.WindowName, &r.Kind, &resets, &r.Model, &r.PlanType, &r.Harness, &r.Attempts, &r.Source,
+		); err != nil {
+			return nil, err
+		}
+		r.Timestamp = parseTimeStr(ts)
+		r.ResetsAt = parseNullTime(resets)
+		if !r.Timestamp.IsZero() {
+			out = append(out, r)
+		}
+	}
+	return out, rows.Err()
 }

@@ -104,17 +104,17 @@ func (s *Server) syncPricingOverrides(ctx context.Context) {
 
 // RecalculateUsageCosts updates usage_events and sessions costs from the current pricing calculator.
 func (s *Server) RecalculateUsageCosts(ctx context.Context) (updatedEvents int64, updatedSessions int64, err error) {
-	return s.store.RecalculateCosts(ctx, func(harness, model string, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64, currentCost float64) (float64, bool) {
+	return s.store.RecalculateCosts(ctx, func(harness, model, serviceTier string, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64, currentCost float64) (float64, bool) {
 		if harness == protocol.SourceHermes {
 			if s.pricing.HasOverride(model) {
-				return s.pricing.EstimateCost(model, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
+				return s.pricing.EstimateCostWithTier(model, serviceTier, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
 			}
 			if currentCost == 0 {
-				return s.pricing.EstimateCost(model, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
+				return s.pricing.EstimateCostWithTier(model, serviceTier, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
 			}
 			return currentCost, false
 		}
-		return s.pricing.EstimateCost(model, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
+		return s.pricing.EstimateCostWithTier(model, serviceTier, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
 	})
 }
 
@@ -145,6 +145,8 @@ func (s *Server) registerRoutes() {
 
 	// Dashboard & Analytics API
 	s.mux.HandleFunc("GET /api/overview", s.handleOverview)
+	s.mux.HandleFunc("GET /api/wrapped", s.handleWrapped)
+	s.mux.HandleFunc("GET /api/limits/value", s.handleLimitsValue)
 	s.mux.HandleFunc("GET /api/timeseries", s.handleTimeseries)
 	s.mux.HandleFunc("GET /api/breakdown", s.handleBreakdown)
 	s.mux.HandleFunc("GET /api/sessions", s.handleListSessions)
