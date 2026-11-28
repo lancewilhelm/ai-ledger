@@ -12,6 +12,7 @@ export type ChartType = 'bar' | 'line'
 const MAX_SERIES = 8
 /** Upper bound on generated empty buckets, so "All time" by hour can't create a runaway axis. */
 const MAX_BUCKETS = 20000
+const costTickFormat = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 4 })
 
 const TOKEN_SERIES = [
   { key: 'input_tokens', label: 'Input', color: 'var(--tok-input)' },
@@ -218,7 +219,15 @@ export default function TimeseriesChart({ points, metric, bucket, groupBy, chart
     <>
       <CartesianGrid vertical={false} className="chart-grid" />
       <XAxis dataKey="label" tickLine={false} axisLine={false} minTickGap={24} className="chart-axis" tick={{ fontSize: 11 }} />
-      <YAxis tickLine={false} axisLine={false} width={56} tickFormatter={(v: number) => (metric === 'cost' ? '$' + fmtCompact(v) : fmtCompact(v))} className="chart-axis" tick={{ fontSize: 11 }} />
+      <YAxis
+        tickLine={false}
+        axisLine={false}
+        width={56}
+        allowDecimals={metric === 'cost'}
+        tickFormatter={(v: number) => metric === 'cost' ? `$${Math.abs(v) < 10000 ? costTickFormat.format(v) : fmtCompact(v)}` : fmtCompact(v)}
+        className="chart-axis"
+        tick={{ fontSize: 11 }}
+      />
       <Tooltip content={tooltip} cursor={{ className: 'chart-cursor' }} />
       {series.length > 1 && <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: 12, paddingTop: 8 }} />}
     </>

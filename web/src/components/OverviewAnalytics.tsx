@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { KeyboardEvent } from 'react'
 import { fmtCompact, fmtInt, fmtPct, fmtUSD } from '../format'
 import type { WrappedResponse } from '../types'
 import { Badge, Card, CodeBlock, Empty, HarnessBadge, Icon, ModelBadge } from './ui'
 
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
-const TURN_BUCKET_LABELS = ['<30s', '30s–1m', '1–2m', '2–5m', '5–10m', '10–15m', '15–30m', '30–60m', '>1h']
+const TURN_BUCKET_LABELS = ['<30s', '30s–1m', '1–2m', '2–5m', '5–10m', '10–15m', '15–30m', '30–60m', '≥1h']
 
 export function fmtSec(s?: number | null): string {
   if (s == null || s <= 0) return '—'
@@ -23,90 +24,137 @@ export function fmtMinuteClock(minute: number): string {
   return `${h12}:${String(m).padStart(2, '0')} ${ampm}`
 }
 
-function InteractiveJoyplot({ data }: { data: WrappedResponse }) {
-  const [hoverDay, setHoverDay] = useState<number | null>(null)
-  const rows = data.joy ?? []
-  const maxV = useMemo(() => {
-    let m = 0.5
-    for (const row of rows) {
-      for (const v of row) {
-        if (v > m) m = v
-      }
-    }
-    return m
-  }, [rows])
+function moveChartFocus(event: KeyboardEvent<HTMLElement | SVGElement>) {
+  const marks = [...event.currentTarget.querySelectorAll<HTMLElement | SVGElement>('[tabindex]')]
+  const index = marks.findIndex(mark => mark === event.target)
+  if (index < 0) return
 
-  if (rows.length === 0) {
+  const last = marks.length - 1
+  let next: number
+  switch (event.key) {
+    case 'ArrowLeft':
+    case 'ArrowUp':
+      next = Math.max(0, index - 1)
+      break
+    case 'ArrowRight':
+    case 'ArrowDown':
+      next = Math.min(last, index + 1)
+      break
+    case 'Home':
+      next = 0
+      break
+    case 'End':
+      next = last
+      break
+    default:
+      return
+  }
+  event.preventDefault()
+  marks[next].focus()
+}
+
+function InteractiveJoyplot({ data }: { data: WrappedResponse }) {
+  const [hoverDay, setHoverDay] = useState<string | null>(null)
+  const [focusDay, setFocusDay] = useState<string | null>(null)
+  const container = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState(920)
+  const rows = data.joy
+  const hasRows = rows.length > 0
+
+  useLayoutEffect(() => {
+    const element = container.current
+    if (!element) return
+    const resize = () => setWidth(element.clientWidth || 920)
+    resize()
+    const observer = new ResizeObserver(resize)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [hasRows])
+
+  const labelW = 82
+  const plotW = width - labelW - 8
+  const rowStep = rows.length > 20 ? 20 : 26
+  const amp = 44
+  const topPad = amp + 6
+  const bottomPad = 28
+  const height = topPad + Math.max(0, rows.length - 1) * rowStep + bottomPad
+  const ridges = useMemo(() => {
+    const maxValue = Math.max(0.5, ...rows.map(row => Math.max(...row)))
+    return rows.map((row, index) => {
+      const baseY = topPad + index * rowStep
+      const points = row.map((value, bin) => {
+        const x = labelW + ((bin + 0.5) / row.length) * plotW
+        const y = baseY - (value / maxValue) * amp
+        return `${x.toFixed(1)},${y.toFixed(1)}`
+      }).join(' L ')
+      const closedLine = `M ${labelW},${baseY} L ${points} L ${labelW + plotW},${baseY}`
+      return { baseY, area: `${closedLine} Z`, line: `M ${points}` }
+    })
+  }, [rows, labelW, plotW, topPad, rowStep, amp])
+
+  if (!hasRows) {
     return <Empty title="No concurrency data in this range" icon="activity" />
   }
 
-  const width = 920
-  const labelW = 76
-  const rightPad = 14
-  const plotW = width - labelW - rightPad
-  const rowStep = rows.length > 20 ? 14 : rows.length > 10 ? 18 : 24
-  const topPad = 30
-  const bottomPad = 28
-  const amp = Math.min(rowStep * 2.4, 44)
-  const height = topPad + Math.max(0, rows.length - 1) * rowStep + bottomPad
-
-  const labelEvery = rows.length > 20 ? 4 : rows.length > 10 ? 2 : 1
-  const hovered = hoverDay != null ? data.daily[hoverDay] : null
-  const hoveredPeak = hoverDay != null ? data.daily_peak[hoverDay] : null
+  const activeDate = hoverDay ?? focusDay
+  const activeIndex = data.daily.findIndex(day => day.date === activeDate)
+  const activeDay = data.daily[activeIndex]
+  const focusIndex = data.daily.findIndex(day => day.date === focusDay)
+  const ticks = width < 300 ? [0, 12, 24] : [0, 6, 12, 18, 24]
+  const detail = (day: WrappedResponse['daily'][number], index: number) =>
+    `Peak ${data.daily_peak[index].toFixed(1)} active agents · ${fmtInt(day.events)} responses · ${fmtInt(day.tokens)} tokens · ${fmtUSD(day.cost, 2)} list-price cost`
 
   return (
-    <div className="joyplot-wrap">
-      <div className="joyplot-meta">
-        {hovered ? (
-          <span>
-            <b>{hovered.label}</b> · Peak <b>{hoveredPeak?.toFixed(1)}×</b> agents · {fmtInt(hovered.events)} responses · {fmtCompact(hovered.tokens)} tokens · {fmtUSD(hovered.cost, 2)}
-          </span>
-        ) : (
-          <span className="muted">
-            Hover a day to inspect its peak concurrency, responses, and list-price cost. Each line tracks overlapping active sessions in 5-minute windows.
-          </span>
-        )}
+    <div ref={container} className="joyplot-wrap">
+      <div className="muted small">Estimated active agents in 5-minute windows · Local time</div>
+      <div className="chart-readout">
+        {activeDay
+          ? <span><b>{activeDay.label}</b> · {detail(activeDay, activeIndex)}</span>
+          : <span className="muted">Hover, tap, or focus a day to see its totals.</span>}
       </div>
-      <svg viewBox={`0 0 ${width} ${height}`} className="joyplot-svg" role="img" aria-label="Agent concurrency ridgeline">
-        {[0, 6, 12, 18, 24].map((hr) => {
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="joyplot-svg"
+        role="group"
+        aria-label="Agent concurrency by day. Use arrow keys to inspect days."
+        onKeyDown={moveChartFocus}
+      >
+        {ticks.map((hr) => {
           const gx = labelW + (hr / 24) * plotW
           return (
             <g key={hr}>
-              <line x1={gx} y1={8} x2={gx} y2={height - bottomPad + 4} className="joy-grid" />
-              <text x={gx} y={height - 8} textAnchor="middle" className="joy-axis">
-                {hr === 0 || hr === 24 ? '12am' : hr === 12 ? '12pm' : hr < 12 ? `${hr}am` : `${hr - 12}pm`}
+              <line x1={gx} y1={4} x2={gx} y2={height - bottomPad + 4} className="joy-grid" />
+              <text x={gx} y={height - 4} textAnchor={hr === 24 ? 'end' : 'middle'} className="joy-axis">
+                {fmtMinuteClock(hr * 60).replace(':00', '')}
               </text>
             </g>
           )
         })}
 
-        {rows.map((row, di) => {
-          const baseY = topPad + di * rowStep
-          const bins = row.length || 1
-          const pts: string[] = []
-          for (let bi = 0; bi < bins; bi++) {
-            const px = labelW + (bi / (bins - 1 || 1)) * plotW
-            const py = baseY - (row[bi] / maxV) * amp
-            pts.push(`${px.toFixed(1)},${py.toFixed(1)}`)
-          }
-          const linePath = `M ${pts.join(' L ')}`
-          const areaPath = `M ${labelW},${baseY} L ${pts.join(' L ')} L ${labelW + plotW},${baseY} Z`
-          const active = hoverDay === di
+        {ridges.map(({ baseY, area, line }, index) => {
+          const day = data.daily[index]
+          const rowTop = index === 0 ? 0 : baseY - rowStep / 2
           return (
             <g
-              key={di}
-              className={`joy-row ${active ? 'active' : ''}`}
-              onMouseEnter={() => setHoverDay(di)}
-              onMouseLeave={() => setHoverDay(null)}
+              key={day.date}
+              className={`joy-row ${activeDate === day.date ? 'active' : ''}`}
+              role="group"
+              tabIndex={index === Math.max(focusIndex, 0) ? 0 : -1}
+              aria-label={`${day.label} · ${detail(day, index)}`}
+              onPointerEnter={event => { if (event.pointerType === 'mouse') setHoverDay(day.date) }}
+              onPointerLeave={() => setHoverDay(null)}
+              onFocus={() => {
+                setHoverDay(null)
+                setFocusDay(day.date)
+              }}
+              onBlur={() => setFocusDay(null)}
+              onClick={event => event.currentTarget.focus()}
             >
-              <path d={areaPath} className="joy-mask" />
-              <path d={areaPath} className="joy-fill" />
-              <path d={linePath} className="joy-stroke" />
-              {(di % labelEvery === 0 || di === rows.length - 1 || active) && (
-                <text x={labelW - 10} y={baseY + 3} textAnchor="end" className="joy-label">
-                  {data.days[di]}
-                </text>
-              )}
+              <rect y={rowTop} width={width} height={baseY + rowStep / 2 - rowTop} className="joy-hit" />
+              <path d={area} className="joy-mask" />
+              <path d={area} className="joy-fill" />
+              <path d={line} className="joy-stroke" />
+              <text x={labelW - 10} y={baseY + 4} textAnchor="end" className="joy-label">{day.label}</text>
             </g>
           )
         })}
@@ -115,29 +163,93 @@ function InteractiveJoyplot({ data }: { data: WrappedResponse }) {
   )
 }
 
+function InteractiveHistogram({ bars, className, description, idleDetail, scaleTicks }: {
+  bars: { label: string; detail: string; heightPct: number; peak?: boolean }[]
+  className: string
+  description: string
+  idleDetail: string
+  scaleTicks?: number[]
+}) {
+  const [hoverIndex, setHoverIndex] = useState<number | null>(null)
+  const [focusIndex, setFocusIndex] = useState<number | null>(null)
+  const activeIndex = hoverIndex ?? focusIndex
+  const activeBar = activeIndex !== null ? bars[activeIndex] : undefined
+  const chart = (
+    <div
+      className={`bar-hist ${className}`}
+      role="group"
+      aria-label={`${description}. Use arrow keys to inspect bars.`}
+      onKeyDown={moveChartFocus}
+    >
+      {bars.map(({ label, detail, heightPct, peak }, index) => (
+        <button
+          key={index}
+          type="button"
+          className={`bar-hist-col ${activeIndex === index ? 'active' : ''}`}
+          tabIndex={index === (focusIndex ?? 0) ? 0 : -1}
+          aria-label={detail}
+          onPointerEnter={event => { if (event.pointerType === 'mouse') setHoverIndex(index) }}
+          onPointerLeave={() => setHoverIndex(null)}
+          onFocus={() => {
+            setHoverIndex(null)
+            setFocusIndex(index)
+          }}
+          onBlur={() => setFocusIndex(null)}
+          onClick={event => event.currentTarget.focus()}
+        >
+          <span className="bar-hist-track">
+            <span className={`bar-hist-fill ${peak ? 'peak' : ''}`} style={{ height: `${heightPct}%` }} />
+          </span>
+          <span className="bar-hist-lbl">{label}</span>
+        </button>
+      ))}
+    </div>
+  )
+  return (
+    <>
+      {scaleTicks ? (
+        <div className="hour-chart">
+          <div className="hour-scale" aria-hidden="true">
+            {scaleTicks.map(tick => <span key={tick}>{fmtCompact(tick)}</span>)}
+          </div>
+          {chart}
+        </div>
+      ) : chart}
+      <div className="chart-readout">
+        {activeBar?.detail ?? <span className="muted">{idleDetail}</span>}
+      </div>
+    </>
+  )
+}
+
 function RhythmCharts({ hours, weekdays }: { hours: number[]; weekdays: number[] }) {
-  const maxH = Math.max(...hours, 1)
+  const maxH = Math.max(...hours, 0)
+  const midTick = Math.max(1, Math.ceil(maxH / 2))
+  const topTick = 2 * midTick
   const maxW = Math.max(...weekdays, 1)
+  const hourDetail = (hr: number) =>
+    `${fmtMinuteClock(hr * 60)}–${fmtMinuteClock((hr + 1) * 60)} · ${fmtInt(hours[hr])} responses`
+
   return (
     <div className="wrapped-two-col">
       <Card title="Activity by Hour of Day (Local)">
-        <div className="bar-hist">
-          {hours.map((v, hr) => {
-            const pct = (v / maxH) * 100
-            const label = hr === 0 ? '12a' : hr === 12 ? '12p' : hr < 12 ? `${hr}a` : `${hr - 12}p`
-            return (
-              <div key={hr} className="bar-hist-col" title={`${label}: ${fmtInt(v)} responses`}>
-                <div className="bar-hist-track">
-                  <span className={`bar-hist-fill ${v === maxH && v > 0 ? 'peak' : ''}`} style={{ height: `${Math.max(v > 0 ? 4 : 0, pct)}%` }} />
-                </div>
-                <span className="bar-hist-lbl">{hr % 3 === 0 ? label : ''}</span>
-              </div>
-            )
-          })}
-        </div>
+        <div className="muted small">Model responses across the selected date range</div>
+        <InteractiveHistogram
+          className="hour-hist"
+          description="Model responses by local hour"
+          idleDetail={maxH > 0 ? `Peak hour · ${hourDetail(hours.indexOf(maxH))}` : 'No model responses'}
+          scaleTicks={[topTick, midTick, 0]}
+          bars={hours.map((count, hr) => ({
+            label: hr % 3 === 0 ? fmtMinuteClock(hr * 60).replace(':00 ', '').toLowerCase() : '',
+            detail: hourDetail(hr),
+            heightPct: (count / topTick) * 100,
+            peak: count === maxH && count > 0,
+          }))}
+        />
       </Card>
 
       <Card title="Activity by Day of Week">
+        <div className="muted small">Model responses across the selected date range</div>
         <div className="weekday-list">
           {WEEKDAYS.map((name, i) => {
             const v = weekdays[i] ?? 0
@@ -148,7 +260,7 @@ function RhythmCharts({ hours, weekdays }: { hours: number[]; weekdays: number[]
                 <div className="sharebar">
                   <span style={{ width: `${pct}%`, background: 'var(--accent)' }} />
                 </div>
-                <span className="num muted small" style={{ width: 56 }}>
+                <span className="num muted small" style={{ width: 56 }} title={`${fmtInt(v)} responses`}>
                   {fmtCompact(v)}
                 </span>
               </div>
@@ -350,9 +462,9 @@ export default function OverviewAnalytics({
 }) {
   if (data.events === 0) return null
 
-  const maxTurnHist = Math.max(...(data.turns?.hist.all ?? [1]), 1)
+  const turns = data.turns
+  const maxTurnHist = Math.max(...(turns?.hist.all ?? []), 1)
   const hasLatency = Boolean(data.latency && data.latency.length > 0)
-  const hasTurns = Boolean(data.turns)
 
   return (
     <>
@@ -361,7 +473,7 @@ export default function OverviewAnalytics({
         actions={
           <div className="toolbar">
             <span className="muted small">
-              {data.start} → {data.end} ({data.days.length}d ridgeline)
+              {data.daily[0]?.date ?? data.start} → {data.end} ({data.joy.length} days)
             </span>
             <button className="btn btn-sm" onClick={onOpenWrapped}>
               <Icon name="sparkles" size={14} />
@@ -451,26 +563,30 @@ export default function OverviewAnalytics({
         )}
       </div>
 
-      {hasTurns && data.turns && (
+      {turns && (
         <Card
           title="Turn Duration Distribution"
           actions={
             <span className="muted small">
-              {fmtInt(data.turns.n)} turns · median {fmtSec(data.turns.median_s)} · p90 {fmtSec(data.turns.p90_s)} · {data.turns.total_hours}h
+              {fmtInt(turns.n)} turns · median {fmtSec(turns.median_s)} · p90 {fmtSec(turns.p90_s)} · {turns.total_hours}h
             </span>
           }
         >
-          <div className="bar-hist turn-hist">
-            {data.turns.hist.all.map((cnt, idx) => (
-              <div key={idx} className="bar-hist-col" title={`${TURN_BUCKET_LABELS[idx]}: ${fmtInt(cnt)} turns`}>
-                <div className="bar-hist-track">
-                  <span className="bar-hist-fill" style={{ height: `${Math.max(cnt > 0 ? 4 : 0, (cnt / maxTurnHist) * 100)}%` }} />
-                </div>
-                <span className="bar-hist-lbl">{TURN_BUCKET_LABELS[idx]}</span>
-              </div>
-            ))}
-          </div>
-          {data.turns.by_model && data.turns.by_model.length > 0 && (
+          <InteractiveHistogram
+            className="turn-hist"
+            description="Distribution of turn durations"
+            idleDetail="Hover, tap, or focus a bar to see its turn count and share."
+            bars={turns.hist.all.map((count, index) => {
+              const label = TURN_BUCKET_LABELS[index]
+              const share = fmtPct(count / turns.n, 1)
+              return {
+                label: label.replace('–', '–\u200b'),
+                detail: `${label} · ${fmtInt(count)} ${count === 1 ? 'turn' : 'turns'} · ${share} of measured turns`,
+                heightPct: Math.max(count > 0 ? 4 : 0, (count / maxTurnHist) * 100),
+              }
+            })}
+          />
+          {turns.by_model && turns.by_model.length > 0 && (
             <div className="table-wrap" style={{ marginTop: 14 }}>
               <table className="table dense">
                 <thead>
@@ -483,7 +599,7 @@ export default function OverviewAnalytics({
                   </tr>
                 </thead>
                 <tbody>
-                  {data.turns.by_model.map((m) => (
+                  {turns.by_model.map((m) => (
                     <tr key={m.model}>
                       <td><ModelBadge model={m.model} /></td>
                       <td className="num">{fmtInt(m.n)}</td>
