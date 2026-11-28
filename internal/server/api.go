@@ -123,7 +123,7 @@ func (s *Server) handleWrapped(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	limitReadings, err := s.store.ListLimitReadings(ctx, nil, nil)
+	limitReadings, err := s.store.ListLimitReadings(ctx, usageFilter.From, f.To)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

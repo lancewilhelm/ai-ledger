@@ -1761,9 +1761,10 @@ func (s *SQLiteStore) GetAllTimeTotals(ctx context.Context) (AnalyticsAllTime, e
 	var firstStr, lastStr sql.NullString
 	err := s.db.QueryRowContext(ctx, `
 		SELECT
-			MIN(timestamp), MAX(timestamp),
+			(SELECT MIN(timestamp) FROM usage_events),
+			(SELECT MAX(timestamp) FROM usage_events),
 			COUNT(*),
-			COUNT(DISTINCT session_id),
+			(SELECT COUNT(DISTINCT session_id) FROM usage_events),
 			COALESCE(SUM(input_tokens + cached_input_tokens + cache_write_5m_tokens + cache_write_1h_tokens + output_tokens), 0),
 			COALESCE(SUM(estimated_cost_usd), 0)
 		FROM usage_events
@@ -1780,46 +1781,66 @@ func (s *SQLiteStore) ListTopTools(ctx context.Context, f QueryFilter, limit int
 	if limit <= 0 || limit > 50 {
 		limit = 16
 	}
-	var conds []string
+	var sessConds []string
 	var args []any
 	if f.From != nil {
-		conds = append(conds, "COALESCE(tc.timestamp, s.started_at) >= ?")
+		sessConds = append(sessConds, "COALESCE(NULLIF(s.ended_at, ''), s.started_at) >= ?")
 		args = append(args, formatTime(*f.From))
 	}
 	if f.To != nil {
-		conds = append(conds, "COALESCE(tc.timestamp, s.started_at) <= ?")
+		sessConds = append(sessConds, "s.started_at <= ?")
 		args = append(args, formatTime(*f.To))
 	}
 	if f.Device != "" {
-		conds = append(conds, "(s.device_id = ? OR d.name = ?)")
+		sessConds = append(sessConds, "(s.device_id = ? OR d.name = ?)")
 		args = append(args, f.Device, f.Device)
 	}
 	if f.Harness != "" {
-		conds = append(conds, "s.harness = ?")
+		sessConds = append(sessConds, "s.harness = ?")
 		args = append(args, f.Harness)
 	}
 	if f.Model != "" {
-		conds = append(conds, "s.model_primary = ?")
+		sessConds = append(sessConds, "s.model_primary = ?")
 		args = append(args, f.Model)
 	}
 	if f.Project != "" {
-		conds = append(conds, "s.project_name = ?")
+		sessConds = append(sessConds, "s.project_name = ?")
 		args = append(args, f.Project)
 	}
-	whereSQL := ""
-	if len(conds) > 0 {
-		whereSQL = " WHERE " + strings.Join(conds, " AND ")
+	sessWhere := ""
+	if len(sessConds) > 0 {
+		sessWhere = " WHERE " + strings.Join(sessConds, " AND ")
+	}
+
+	var tcConds []string
+	if f.From != nil {
+		tcConds = append(tcConds, "COALESCE(tc.timestamp, s.started_at) >= ?")
+		args = append(args, formatTime(*f.From))
+	}
+	if f.To != nil {
+		tcConds = append(tcConds, "COALESCE(tc.timestamp, s.started_at) <= ?")
+		args = append(args, formatTime(*f.To))
+	}
+	tcWhere := ""
+	if len(tcConds) > 0 {
+		tcWhere = " WHERE " + strings.Join(tcConds, " AND ")
 	}
 	args = append(args, limit)
+
 	rows, err := s.db.QueryContext(ctx, `
+		WITH active_sessions AS MATERIALIZED (
+			SELECT s.id, s.started_at
+			FROM sessions s
+			JOIN devices d ON d.id = s.device_id
+			`+sessWhere+`
+		)
 		SELECT
 			COALESCE(NULLIF(tc.tool_name, ''), 'unknown') AS tool,
 			COUNT(*) AS calls,
 			COALESCE(SUM(tc.is_error), 0) AS errs
-		FROM tool_calls tc
-		JOIN sessions s ON s.id = tc.session_id
-		JOIN devices d ON d.id = s.device_id
-	`+whereSQL+`
+		FROM active_sessions s
+		CROSS JOIN tool_calls tc ON tc.session_id = s.id
+	`+tcWhere+`
 		GROUP BY tool
 		ORDER BY calls DESC, tool ASC
 		LIMIT ?
@@ -1841,40 +1862,59 @@ func (s *SQLiteStore) ListTopTools(ctx context.Context, f QueryFilter, limit int
 }
 
 func (s *SQLiteStore) ListTurnInputs(ctx context.Context, f QueryFilter) ([]AnalyticsTurnInput, error) {
-	var conds []string
+	var sessConds []string
 	var args []any
-	conds = append(conds, "m.timestamp IS NOT NULL AND m.timestamp != ''")
-	conds = append(conds, "m.role IN ('user', 'assistant')")
 	if f.From != nil {
-		conds = append(conds, "m.timestamp >= ?")
+		sessConds = append(sessConds, "COALESCE(NULLIF(s.ended_at, ''), s.started_at) >= ?")
 		args = append(args, formatTime(*f.From))
 	}
 	if f.To != nil {
-		conds = append(conds, "m.timestamp <= ?")
+		sessConds = append(sessConds, "s.started_at <= ?")
 		args = append(args, formatTime(*f.To))
 	}
 	if f.Device != "" {
-		conds = append(conds, "(s.device_id = ? OR d.name = ?)")
+		sessConds = append(sessConds, "(s.device_id = ? OR d.name = ?)")
 		args = append(args, f.Device, f.Device)
 	}
 	if f.Harness != "" {
-		conds = append(conds, "s.harness = ?")
+		sessConds = append(sessConds, "s.harness = ?")
 		args = append(args, f.Harness)
 	}
-	if f.Model != "" {
-		conds = append(conds, "COALESCE(NULLIF(m.model, ''), s.model_primary) = ?")
-		args = append(args, f.Model)
-	}
 	if f.Project != "" {
-		conds = append(conds, "s.project_name = ?")
+		sessConds = append(sessConds, "s.project_name = ?")
 		args = append(args, f.Project)
 	}
+	sessWhere := ""
+	if len(sessConds) > 0 {
+		sessWhere = " WHERE " + strings.Join(sessConds, " AND ")
+	}
+
+	var msgConds []string
+	msgConds = append(msgConds, "m.timestamp IS NOT NULL AND m.timestamp != ''")
+	msgConds = append(msgConds, "m.role IN ('user', 'assistant')")
+	if f.From != nil {
+		msgConds = append(msgConds, "m.timestamp >= ?")
+		args = append(args, formatTime(*f.From))
+	}
+	if f.To != nil {
+		msgConds = append(msgConds, "m.timestamp <= ?")
+		args = append(args, formatTime(*f.To))
+	}
+	if f.Model != "" {
+		msgConds = append(msgConds, "COALESCE(NULLIF(m.model, ''), s.model_primary) = ?")
+		args = append(args, f.Model)
+	}
 	rows, err := s.db.QueryContext(ctx, `
+		WITH active_sessions AS MATERIALIZED (
+			SELECT s.id, s.model_primary
+			FROM sessions s
+			JOIN devices d ON d.id = s.device_id
+			`+sessWhere+`
+		)
 		SELECT m.session_id, m.role, COALESCE(NULLIF(m.model, ''), s.model_primary), m.timestamp
-		FROM messages m
-		JOIN sessions s ON s.id = m.session_id
-		JOIN devices d ON d.id = s.device_id
-		WHERE `+strings.Join(conds, " AND ")+`
+		FROM active_sessions s
+		CROSS JOIN messages m ON m.session_id = s.id
+		WHERE `+strings.Join(msgConds, " AND ")+`
 		ORDER BY m.session_id ASC, m.ordinal ASC
 	`, args...)
 	if err != nil {
@@ -1952,7 +1992,11 @@ func (s *SQLiteStore) ListLimitReadings(ctx context.Context, from, to *time.Time
 	// so Subscription Value works immediately without requiring a full archive reparse.
 	legacyRows, err := s.db.QueryContext(ctx, `
 		SELECT id, device_id, harness, session_id, timestamp, limit_id, plan_type,
-		       primary_used_pct, secondary_used_pct, raw_json
+		       primary_used_pct, secondary_used_pct,
+		       CAST(COALESCE(CASE WHEN json_valid(raw_json) THEN COALESCE(json_extract(raw_json, '$.primary.window_minutes'), json_extract(raw_json, '$.primary.window_duration_mins')) END, 300) AS INTEGER),
+		       CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.primary.resets_at') END,
+		       CAST(COALESCE(CASE WHEN json_valid(raw_json) THEN COALESCE(json_extract(raw_json, '$.secondary.window_minutes'), json_extract(raw_json, '$.secondary.window_duration_mins')) END, 10080) AS INTEGER),
+		       CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.secondary.resets_at') END
 		FROM rate_limit_snapshots`+whereSQL+` ORDER BY timestamp ASC
 	`, args...)
 	if err != nil {
@@ -1962,10 +2006,12 @@ func (s *SQLiteStore) ListLimitReadings(ctx context.Context, from, to *time.Time
 
 	for legacyRows.Next() {
 		var (
-			id, devID, harness, sessID, tsStr, limitID, planType, rawJSON string
-			p1, p2                                                        sql.NullFloat64
+			id, devID, harness, sessID, tsStr, limitID, planType string
+			p1, p2                                               sql.NullFloat64
+			p1Mins, p2Mins                                       int
+			p1Reset, p2Reset                                     any
 		)
-		if err := legacyRows.Scan(&id, &devID, &harness, &sessID, &tsStr, &limitID, &planType, &p1, &p2, &rawJSON); err != nil {
+		if err := legacyRows.Scan(&id, &devID, &harness, &sessID, &tsStr, &limitID, &planType, &p1, &p2, &p1Mins, &p1Reset, &p2Mins, &p2Reset); err != nil {
 			continue
 		}
 		if seenCodexSessions[sessID] {
@@ -1979,32 +2025,11 @@ func (s *SQLiteStore) ListLimitReadings(ctx context.Context, from, to *time.Time
 		if lid == "" {
 			lid = "codex"
 		}
-		var parsedRaw struct {
-			Primary *struct {
-				UsedPercent       float64 `json:"used_percent"`
-				WindowMinutes     int     `json:"window_minutes"`
-				WindowDurationMin int     `json:"window_duration_mins"`
-				ResetsAt          any     `json:"resets_at"`
-			} `json:"primary"`
-			Secondary *struct {
-				UsedPercent       float64 `json:"used_percent"`
-				WindowMinutes     int     `json:"window_minutes"`
-				WindowDurationMin int     `json:"window_duration_mins"`
-				ResetsAt          any     `json:"resets_at"`
-			} `json:"secondary"`
-		}
-		_ = json.Unmarshal([]byte(rawJSON), &parsedRaw)
 
 		if p1.Valid {
-			mins := 300
-			var resets *time.Time
-			if parsedRaw.Primary != nil {
-				if parsedRaw.Primary.WindowMinutes > 0 {
-					mins = parsedRaw.Primary.WindowMinutes
-				} else if parsedRaw.Primary.WindowDurationMin > 0 {
-					mins = parsedRaw.Primary.WindowDurationMin
-				}
-				resets = parseAnyEpochOrISO(parsedRaw.Primary.ResetsAt)
+			mins := p1Mins
+			if mins <= 0 {
+				mins = 300
 			}
 			out = append(out, protocol.LimitReadingRecord{
 				ID:          id + ":p",
@@ -2015,21 +2040,15 @@ func (s *SQLiteStore) ListLimitReadings(ctx context.Context, from, to *time.Time
 				LimitID:     lid,
 				WindowName:  fmt.Sprintf("%s:%dm", lid, mins),
 				UsedPercent: p1.Float64,
-				ResetsAt:    resets,
+				ResetsAt:    parseAnyEpochOrISO(p1Reset),
 				PlanType:    strings.ToLower(strings.TrimSpace(planType)),
 				Source:      "codex-rollout",
 			})
 		}
 		if p2.Valid {
-			mins := 10080
-			var resets *time.Time
-			if parsedRaw.Secondary != nil {
-				if parsedRaw.Secondary.WindowMinutes > 0 {
-					mins = parsedRaw.Secondary.WindowMinutes
-				} else if parsedRaw.Secondary.WindowDurationMin > 0 {
-					mins = parsedRaw.Secondary.WindowDurationMin
-				}
-				resets = parseAnyEpochOrISO(parsedRaw.Secondary.ResetsAt)
+			mins := p2Mins
+			if mins <= 0 {
+				mins = 10080
 			}
 			out = append(out, protocol.LimitReadingRecord{
 				ID:          id + ":s",
@@ -2040,7 +2059,7 @@ func (s *SQLiteStore) ListLimitReadings(ctx context.Context, from, to *time.Time
 				LimitID:     lid,
 				WindowName:  fmt.Sprintf("%s:%dm", lid, mins),
 				UsedPercent: p2.Float64,
-				ResetsAt:    resets,
+				ResetsAt:    parseAnyEpochOrISO(p2Reset),
 				PlanType:    strings.ToLower(strings.TrimSpace(planType)),
 				Source:      "codex-rollout",
 			})
@@ -2051,6 +2070,11 @@ func (s *SQLiteStore) ListLimitReadings(ctx context.Context, from, to *time.Time
 
 func parseAnyEpochOrISO(v any) *time.Time {
 	switch x := v.(type) {
+	case int64:
+		if x <= 0 {
+			return nil
+		}
+		return parseAnyEpochOrISO(float64(x))
 	case float64:
 		if x <= 0 {
 			return nil
@@ -2067,6 +2091,8 @@ func parseAnyEpochOrISO(v any) *time.Time {
 		if !t.IsZero() {
 			return &t
 		}
+	case []byte:
+		return parseAnyEpochOrISO(string(x))
 	}
 	return nil
 }
