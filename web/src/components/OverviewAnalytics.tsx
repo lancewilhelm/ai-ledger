@@ -5,6 +5,7 @@ import type { WrappedResponse } from '../types'
 import { Badge, Card, CodeBlock, Empty, HarnessBadge, Icon, ModelBadge } from './ui'
 
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+const JOYPLOT_HOURS = Array.from({ length: 25 }, (_, hr) => hr)
 const TURN_BUCKET_LABELS = ['<30s', '30s–1m', '1–2m', '2–5m', '5–10m', '10–15m', '15–30m', '30–60m', '≥1h']
 
 export function fmtSec(s?: number | null): string {
@@ -100,7 +101,8 @@ function InteractiveJoyplot({ data }: { data: WrappedResponse }) {
   const activeIndex = data.daily.findIndex(day => day.date === activeDate)
   const activeDay = data.daily[activeIndex]
   const focusIndex = data.daily.findIndex(day => day.date === focusDay)
-  const ticks = width < 300 ? [0, 12, 24] : [0, 6, 12, 18, 24]
+  const axisY = height - bottomPad
+  const majorTicks = new Set(width < 300 ? [0, 12, 24] : [0, 6, 12, 18, 24])
   const detail = (day: WrappedResponse['daily'][number], index: number) =>
     `Peak ${data.daily_peak[index].toFixed(1)} active agents · ${fmtInt(day.events)} responses · ${fmtInt(day.tokens)} tokens · ${fmtUSD(day.cost, 2)} list-price cost`
 
@@ -119,14 +121,24 @@ function InteractiveJoyplot({ data }: { data: WrappedResponse }) {
         aria-label="Agent concurrency by day. Use arrow keys to inspect days."
         onKeyDown={moveChartFocus}
       >
-        {ticks.map((hr) => {
+        {JOYPLOT_HOURS.map((hr) => {
           const gx = labelW + (hr / 24) * plotW
+          const isMajor = majorTicks.has(hr)
           return (
             <g key={hr}>
-              <line x1={gx} y1={4} x2={gx} y2={height - bottomPad + 4} className="joy-grid" />
-              <text x={gx} y={height - 4} textAnchor={hr === 24 ? 'end' : 'middle'} className="joy-axis">
-                {fmtMinuteClock(hr * 60).replace(':00', '')}
-              </text>
+              {isMajor && <line x1={gx} y1={4} x2={gx} y2={axisY} className="joy-grid" />}
+              <line
+                x1={gx}
+                y1={axisY}
+                x2={gx}
+                y2={axisY + (isMajor ? 7 : 4)}
+                className={isMajor ? 'joy-tick joy-tick-major' : 'joy-tick'}
+              />
+              {isMajor && (
+                <text x={gx} y={height - 4} textAnchor={hr === 24 ? 'end' : 'middle'} className="joy-axis">
+                  {fmtMinuteClock(hr * 60).replace(':00', '')}
+                </text>
+              )}
             </g>
           )
         })}

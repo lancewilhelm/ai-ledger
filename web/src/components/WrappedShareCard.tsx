@@ -171,6 +171,8 @@ function drawJoyplot(
   const stepY = rows.length > 1 ? availH / (rows.length - 1) : availH
   const amp = Math.min(stepY * 2.5, availH * 0.24)
 
+  const axisY = y + h - bottomPad
+
   ctx.save()
   ctx.strokeStyle = pal.border
   ctx.globalAlpha = 0.5
@@ -179,7 +181,17 @@ function drawJoyplot(
     const gx = plotX + (hr / 24) * plotW
     ctx.beginPath()
     ctx.moveTo(gx, y + 4)
-    ctx.lineTo(gx, y + h - bottomPad + 4)
+    ctx.lineTo(gx, axisY)
+    ctx.stroke()
+  }
+  ctx.strokeStyle = pal.muted
+  for (let hr = 0; hr <= 24; hr++) {
+    const gx = plotX + (hr / 24) * plotW
+    const isMajor = hr % 6 === 0
+    ctx.globalAlpha = isMajor ? 0.7 : 0.45
+    ctx.beginPath()
+    ctx.moveTo(gx, axisY)
+    ctx.lineTo(gx, axisY + (isMajor ? 6 : 3.5))
     ctx.stroke()
   }
   ctx.restore()

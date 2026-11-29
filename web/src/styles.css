@@ -476,6 +476,8 @@ pre { margin: 0; }
 .joyplot-wrap .chart-readout { min-height: 2lh; }
 .joyplot-svg { width: 100%; height: auto; display: block; }
 .joy-grid { stroke: var(--border); stroke-dasharray: 2 3; opacity: 0.65; }
+.joy-tick { stroke: var(--muted); stroke-width: 1; opacity: 0.5; }
+.joy-tick-major { opacity: 0.75; }
 .joy-axis, .joy-label { fill: var(--muted); font: 11px var(--mono); font-feature-settings: normal; }
 .joy-hit { fill: transparent; }
 .joy-row { cursor: pointer; }
