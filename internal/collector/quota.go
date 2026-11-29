@@ -72,9 +72,9 @@ type quotaReadingLine struct {
 }
 
 type quotaPollState struct {
-	LastPolled map[string]int64             `json:"last_polled,omitempty"`
-	LastDirMod map[string]int64             `json:"last_dir_mod,omitempty"`
-	LastValues map[string]quotaReadingLine  `json:"last_values,omitempty"`
+	LastPolled map[string]int64            `json:"last_polled,omitempty"`
+	LastDirMod map[string]int64            `json:"last_dir_mod,omitempty"`
+	LastValues map[string]quotaReadingLine `json:"last_values,omitempty"`
 }
 
 func quotaStatePath(cfg Config) string {
@@ -153,8 +153,11 @@ func appendChangedLimitReadings(cfg Config, st *quotaPollState, readings []quota
 // PollAgyQuota checks `agy -p /quota --output-format json` at most every 15 minutes
 // when Antigravity conversation directories have changed (or every 6 hours), and appends
 // any changed quota readings to the collector's limits.jsonl file.
+//
+// It does nothing unless sources.enable_agy_quota_poll is set, because automated
+// quota checks have been reported to get Antigravity accounts banned.
 func PollAgyQuota(ctx context.Context, cfg Config) int {
-	if cfg.Sources.DisableQuotaPoll || cfg.Sources.LimitsPath == "" {
+	if !cfg.Sources.EnableAgyQuotaPoll || cfg.Sources.LimitsPath == "" {
 		return 0
 	}
 	agyBin, err := exec.LookPath("agy")

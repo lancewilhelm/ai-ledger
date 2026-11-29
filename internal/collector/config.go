@@ -42,9 +42,12 @@ type SourcesConfig struct {
 	DisableZed       bool   `json:"disable_zed,omitempty"`
 	DisableVSCode    bool   `json:"disable_vscode_chat,omitempty"`
 	DisableCopilot   bool   `json:"disable_copilot_cli,omitempty"`
-	DisableQuotaPoll bool   `json:"disable_quota_poll,omitempty"`
-	DisableSQLite    bool   `json:"disable_sqlite_snapshots,omitempty"`
-	FullT3Snapshot   bool   `json:"full_t3_snapshot,omitempty"` // default false: extract compact T3 metadata/orchestration tables only
+	// EnableAgyQuotaPoll opts in to running `agy -p /quota` during sync. It is off by
+	// default because automated quota checks against Antigravity accounts have been
+	// reported to trigger account bans. Passive parsing of agy logs always runs.
+	EnableAgyQuotaPoll bool `json:"enable_agy_quota_poll,omitempty"`
+	DisableSQLite      bool `json:"disable_sqlite_snapshots,omitempty"`
+	FullT3Snapshot     bool `json:"full_t3_snapshot,omitempty"` // default false: extract compact T3 metadata/orchestration tables only
 }
 
 // ExtraSource lets users archive arbitrary extra directories (e.g., opencode, gemini CLI, cursor).
