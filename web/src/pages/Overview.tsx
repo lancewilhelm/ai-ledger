@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { api, filterParams, rangeBounds, tzOffsetMinutes } from '../api'
 import { useApp } from '../context'
 import { useAsync, usePersistentState } from '../hooks'
@@ -58,10 +58,17 @@ const BREAK_TABS: { value: BreakKey; label: string; filter?: 'harness' | 'model'
   { value: 'by_effort', label: 'Effort' },
 ]
 
+const BREAK_KEYS: readonly BreakKey[] = ['by_harness', 'by_model', 'by_device', 'by_project', 'by_effort']
+const SHARE_MODES = ['cost', 'tokens'] as const
+const METRICS: readonly Metric[] = ['tokens', 'cost', 'calls']
+const BUCKETS: readonly Bucket[] = ['hour', 'day', 'week']
+const CHART_TYPES: readonly ChartType[] = ['bar', 'line']
+const GROUP_BYS: readonly GroupBy[] = ['none', 'harness', 'model', 'device', 'project']
+
 function Breakdown({ data }: { data: OverviewResponse }) {
   const { setFilter, filters } = useApp()
-  const [tab, setTab] = useState<BreakKey>('by_harness')
-  const [shareBy, setShareBy] = useState<'cost' | 'tokens'>('cost')
+  const [tab, setTab] = usePersistentState<BreakKey>('ail-breakdown-tab', 'by_harness', BREAK_KEYS)
+  const [shareBy, setShareBy] = usePersistentState<'cost' | 'tokens'>('ail-breakdown-share', 'cost', SHARE_MODES)
   const def = BREAK_TABS.find((t) => t.value === tab)!
   const rows: BreakdownRow[] = data[tab] ?? []
   const colorMode: ColorMode = tab === 'by_harness' ? 'harness' : tab === 'by_model' ? 'model' : 'category'
@@ -161,10 +168,10 @@ function Breakdown({ data }: { data: OverviewResponse }) {
 
 export default function OverviewPage() {
   const { filters, refreshKey, navigate } = useApp()
-  const [metric, setMetric] = useState<Metric>('tokens')
-  const [bucket, setBucket] = useState<Bucket>(filters.range === '24h' ? 'hour' : 'day')
-  const [groupBy, setGroupBy] = useState<GroupBy>('none')
-  const [chartType, setChartType] = usePersistentState<ChartType>('ail-chart-type', 'bar')
+  const [metric, setMetric] = usePersistentState<Metric>('ail-chart-metric', 'tokens', METRICS)
+  const [bucket, setBucket] = usePersistentState<Bucket>('ail-chart-bucket', filters.range === '24h' ? 'hour' : 'day', BUCKETS)
+  const [groupBy, setGroupBy] = usePersistentState<GroupBy>('ail-chart-groupby', 'none', GROUP_BYS)
+  const [chartType, setChartType] = usePersistentState<ChartType>('ail-chart-type', 'bar', CHART_TYPES)
 
   // Pick a matching bucket when the range changes: hourly for 24h, and back to
   // daily when leaving 24h. Week stays selected if the user chose it.

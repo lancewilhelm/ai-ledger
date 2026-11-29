@@ -1,12 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import { colorFor } from '../colors'
 import { fmtCompact, fmtInt, fmtPct, fmtUSD } from '../format'
+import { usePersistentBool, usePersistentState } from '../hooks'
 import type { WrappedResponse } from '../types'
 import { Card, Icon, Segmented } from './ui'
 
 export type ShareLayout = 'bento' | 'joyplot' | 'models' | 'rhythm'
 export type ShareFormat = 'wide' | 'square' | 'story'
 export type ShareTheme = 'sage' | 'midnight' | 'paper'
+
+const SHARE_LAYOUTS: readonly ShareLayout[] = ['bento', 'joyplot', 'models', 'rhythm']
+const SHARE_FORMATS: readonly ShareFormat[] = ['wide', 'square', 'story']
+const SHARE_THEMES: readonly ShareTheme[] = ['sage', 'midnight', 'paper']
 
 // Logical canvas sizes tuned so typography and charts stay large and legible on mobile feeds.
 // Exported at 2x DPR (e.g. 2400x1350, 1600x1600, 1280x1920 PNG).
@@ -804,11 +809,11 @@ export default function WrappedShareCard({
   onHandleChange?: (v: string) => void
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const [layout, setLayout] = useState<ShareLayout>('bento')
-  const [format, setFormat] = useState<ShareFormat>('wide')
-  const [theme, setTheme] = useState<ShareTheme>('sage')
-  const [internalShowCost, setInternalShowCost] = useState(true)
-  const [internalHandle, setInternalHandle] = useState('')
+  const [layout, setLayout] = usePersistentState<ShareLayout>('ail-wrapped-layout', 'bento', SHARE_LAYOUTS)
+  const [format, setFormat] = usePersistentState<ShareFormat>('ail-wrapped-format', 'wide', SHARE_FORMATS)
+  const [theme, setTheme] = usePersistentState<ShareTheme>('ail-wrapped-theme', 'sage', SHARE_THEMES)
+  const [internalShowCost, setInternalShowCost] = usePersistentBool('ail-wrapped-show-cost', true)
+  const [internalHandle, setInternalHandle] = usePersistentState<string>('ail-wrapped-handle', '')
   const [copying, setCopying] = useState(false)
 
   const showCost = controlledShowCost ?? internalShowCost

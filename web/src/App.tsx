@@ -52,7 +52,7 @@ function localDateInputValue(d: Date): string {
 
 function loadFilters(): Filters {
   try {
-    const raw = sessionStorage.getItem('ail-filters')
+    const raw = localStorage.getItem('ail-filters') ?? sessionStorage.getItem('ail-filters')
     if (raw) return { ...DEFAULT_FILTERS, ...JSON.parse(raw) }
   } catch {
     /* ignore */
@@ -132,7 +132,7 @@ export default function App() {
 
   useEffect(() => {
     try {
-      sessionStorage.setItem('ail-filters', JSON.stringify(filters))
+      localStorage.setItem('ail-filters', JSON.stringify(filters))
     } catch {
       /* ignore */
     }

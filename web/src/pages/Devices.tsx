@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ApiError, api, filterParams, getAdminToken, setAdminToken } from '../api'
 import { useApp } from '../context'
-import { useAsync } from '../hooks'
+import { useAsync, usePersistentState } from '../hooks'
 import { fmtBytes, fmtCompact, fmtDate, fmtInt, fmtRelative, fmtUSD, shortPath } from '../format'
 import type { DeviceInfo, RawFileRecord } from '../types'
 import { Badge, Card, CodeBlock, CopyButton, Empty, ErrorBox, HarnessBadge, Icon, Modal, Pager, Spinner, StatusBadge } from '../components/ui'
@@ -135,9 +135,9 @@ function AddDeviceModal({ onClose, onCreated }: { onClose: () => void; onCreated
 
 function FilesTable({ devices }: { devices: DeviceInfo[] }) {
   const { refreshKey } = useApp()
-  const [device, setDevice] = useState('')
-  const [source, setSource] = useState('')
-  const [status, setStatus] = useState('')
+  const [device, setDevice] = usePersistentState<string>('ail-files-device', '')
+  const [source, setSource] = usePersistentState<string>('ail-files-source', '', ['', ...SOURCES])
+  const [status, setStatus] = usePersistentState<string>('ail-files-status', '', ['', ...STATUSES])
   const [offset, setOffset] = useState(0)
   useEffect(() => setOffset(0), [device, source, status])
   const p = new URLSearchParams({ limit: String(FILE_LIMIT), offset: String(offset) })

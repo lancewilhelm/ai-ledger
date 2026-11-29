@@ -49,22 +49,63 @@ export function useDebounced<T>(value: T, ms = 300): T {
   return v
 }
 
-export function usePersistentState<T extends string>(key: string, initial: T): [T, (v: T) => void] {
+export function usePersistentState<T extends string>(
+  key: string,
+  initial: T,
+  allowed?: readonly T[],
+): [T, (v: T | ((prev: T) => T)) => void] {
   const [v, setV] = useState<T>(() => {
     try {
-      return (localStorage.getItem(key) as T | null) ?? initial
+      const saved = localStorage.getItem(key)
+      if (saved === null) return initial
+      if (allowed && !allowed.includes(saved as T)) return initial
+      return saved as T
     } catch {
       return initial
     }
   })
   const set = useCallback(
-    (nv: T) => {
-      setV(nv)
-      try {
-        localStorage.setItem(key, nv)
-      } catch {
-        /* ignore */
-      }
+    (nv: T | ((prev: T) => T)) => {
+      setV((prev) => {
+        const next = typeof nv === 'function' ? (nv as (p: T) => T)(prev) : nv
+        try {
+          localStorage.setItem(key, next)
+        } catch {
+          /* ignore */
+        }
+        return next
+      })
+    },
+    [key],
+  )
+  return [v, set]
+}
+
+export function usePersistentBool(
+  key: string,
+  initial: boolean,
+): [boolean, (v: boolean | ((prev: boolean) => boolean)) => void] {
+  const [v, setV] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(key)
+      if (saved === 'true') return true
+      if (saved === 'false') return false
+      return initial
+    } catch {
+      return initial
+    }
+  })
+  const set = useCallback(
+    (nv: boolean | ((prev: boolean) => boolean)) => {
+      setV((prev) => {
+        const next = typeof nv === 'function' ? (nv as (p: boolean) => boolean)(prev) : nv
+        try {
+          localStorage.setItem(key, String(next))
+        } catch {
+          /* ignore */
+        }
+        return next
+      })
     },
     [key],
   )

@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import { api, filterParams, tzOffsetMinutes } from '../api'
 import { useApp } from '../context'
-import { useAsync } from '../hooks'
+import { useAsync, usePersistentBool, usePersistentState } from '../hooks'
 import { fmtCompact, fmtInt, fmtPct, fmtUSD } from '../format'
 import type { WrappedResponse } from '../types'
 import { Card, Empty, ErrorBox, Icon, Spinner } from '../components/ui'
@@ -55,8 +55,8 @@ function buildMarkdownRecap(data: WrappedResponse, showCost: boolean, handle: st
 
 export default function WrappedPage() {
   const { filters, refreshKey, toast, navigate } = useApp()
-  const [showCost, setShowCost] = useState(true)
-  const [handle, setHandle] = useState('')
+  const [showCost, setShowCost] = usePersistentBool('ail-wrapped-show-cost', true)
+  const [handle, setHandle] = usePersistentState<string>('ail-wrapped-handle', '')
   const fkey = JSON.stringify(filters)
 
   const res = useAsync<WrappedResponse>(

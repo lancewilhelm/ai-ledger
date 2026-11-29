@@ -1,12 +1,14 @@
 import { useMemo, useState } from 'react'
 import { ApiError, api, getAdminToken, setAdminToken } from '../api'
 import { useApp } from '../context'
-import { useAsync } from '../hooks'
+import { useAsync, usePersistentState } from '../hooks'
 import { fmtCompact, fmtDate, fmtInt, fmtRelative, fmtUSD } from '../format'
 import type { ModelRateView, PricingResponse } from '../types'
 import { Badge, Card, Empty, ErrorBox, HarnessBadge, Icon, Modal, Spinner, Tabs, colorFor } from '../components/ui'
 
 type PricingTab = 'observed' | 'overrides' | 'catalog'
+const PRICING_TABS: readonly PricingTab[] = ['observed', 'overrides', 'catalog']
+const SOURCE_FILTERS = ['', 'override', 'rates_file', 'archived_rates', 'builtin', 'unmatched'] as const
 
 function adminErrorMessage(e: unknown): string {
   if (e instanceof ApiError && e.status === 401) return 'Admin token required or invalid — set it with the “Admin token” button.'
@@ -311,9 +313,9 @@ export default function SettingsPage() {
   const [localTick, setLocalTick] = useState(0)
   const pricing = useAsync<PricingResponse>((s) => api.get('/api/pricing', undefined, s), [refreshKey, localTick])
 
-  const [tab, setTab] = useState<PricingTab>('observed')
-  const [query, setQuery] = useState('')
-  const [sourceFilter, setSourceFilter] = useState('')
+  const [tab, setTab] = usePersistentState<PricingTab>('ail-settings-tab', 'observed', PRICING_TABS)
+  const [query, setQuery] = usePersistentState<string>('ail-settings-query', '')
+  const [sourceFilter, setSourceFilter] = usePersistentState<string>('ail-settings-source', '', SOURCE_FILTERS)
   const [draft, setDraft] = useState<OverrideDraft | null>(null)
   const [showToken, setShowToken] = useState(false)
   const [recalculating, setRecalculating] = useState(false)

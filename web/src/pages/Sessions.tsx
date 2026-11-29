@@ -1,13 +1,15 @@
 import { useEffect, useState } from 'react'
 import { api, filterParams } from '../api'
 import { useApp } from '../context'
-import { useAsync, useDebounced } from '../hooks'
+import { useAsync, useDebounced, usePersistentState } from '../hooks'
 import { fmtCompact, fmtDate, fmtInt, fmtRelative, fmtUSD, shortPath } from '../format'
 import type { SessionSummary } from '../types'
 import { Card, Empty, ErrorBox, HarnessBadge, Icon, Pager, Spinner, colorFor } from '../components/ui'
 import Onboarding from '../components/Onboarding'
 
 type Sort = 'ended_at' | 'started_at' | 'cost' | 'tokens' | 'messages'
+const SORTS: readonly Sort[] = ['ended_at', 'started_at', 'cost', 'tokens', 'messages']
+const ORDERS = ['asc', 'desc'] as const
 const LIMIT = 50
 
 interface ListResp {
@@ -27,10 +29,10 @@ function SortTh({ label, k, sort, order, onSort, className = '' }: { label: stri
 
 export default function SessionsPage() {
   const { filters, refreshKey, openSession, navigate } = useApp()
-  const [sort, setSort] = useState<Sort>('ended_at')
-  const [order, setOrder] = useState<'asc' | 'desc'>('desc')
+  const [sort, setSort] = usePersistentState<Sort>('ail-sessions-sort', 'ended_at', SORTS)
+  const [order, setOrder] = usePersistentState<'asc' | 'desc'>('ail-sessions-order', 'desc', ORDERS)
   const [offset, setOffset] = useState(0)
-  const [q, setQ] = useState('')
+  const [q, setQ] = usePersistentState<string>('ail-sessions-query', '')
   const dq = useDebounced(q, 250)
   const fkey = JSON.stringify(filters)
 

@@ -13,7 +13,7 @@ export default function SearchPage() {
   const { filters, refreshKey, openSession } = useApp()
   const [q, setQ] = useState(() => {
     try {
-      return sessionStorage.getItem('ail-search') ?? ''
+      return localStorage.getItem('ail-search') ?? sessionStorage.getItem('ail-search') ?? ''
     } catch {
       return ''
     }
@@ -32,7 +32,7 @@ export default function SearchPage() {
 
   useEffect(() => {
     try {
-      sessionStorage.setItem('ail-search', q)
+      localStorage.setItem('ail-search', q)
     } catch {
       /* ignore */
     }

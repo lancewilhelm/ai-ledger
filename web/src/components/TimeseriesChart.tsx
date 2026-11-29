@@ -80,6 +80,12 @@ function fmtVal(v: number, m: Metric): string {
   return m === 'cost' ? fmtUSD(v) : m === 'tokens' ? fmtCompact(v) : fmtInt(v)
 }
 
+function fmtAxisCompact(v: number): string {
+  return fmtCompact(v)
+    .replace(/\.0+([KMBT])$/, '$1')
+    .replace(/(\.\d)0([KMBT])$/, '$1$2')
+}
+
 interface Row {
   bucket: string
   label: string
@@ -222,9 +228,9 @@ export default function TimeseriesChart({ points, metric, bucket, groupBy, chart
       <YAxis
         tickLine={false}
         axisLine={false}
-        width={56}
+        width={60}
         allowDecimals={metric === 'cost'}
-        tickFormatter={(v: number) => metric === 'cost' ? `$${Math.abs(v) < 10000 ? costTickFormat.format(v) : fmtCompact(v)}` : fmtCompact(v)}
+        tickFormatter={(v: number) => metric === 'cost' ? `$${Math.abs(v) < 10000 ? costTickFormat.format(v) : fmtAxisCompact(v)}` : fmtAxisCompact(v)}
         className="chart-axis"
         tick={{ fontSize: 11 }}
       />
