@@ -490,6 +490,11 @@ svg text { font-feature-settings: normal; }
 .joy-row.active .joy-fill { opacity: 0.34; }
 .joy-row.active .joy-stroke { opacity: 1; stroke-width: 2.2; }
 .joy-row.active .joy-label { fill: var(--text); font-weight: 650; }
+.joy-hover { pointer-events: none; }
+.joy-hover-line { stroke: var(--accent); stroke-width: 1; opacity: 0.75; }
+.joy-hover-dot { fill: var(--accent); stroke: var(--surface); stroke-width: 1.5; }
+.joy-hover-pill { fill: var(--surface-2); stroke: var(--border-strong); stroke-width: 1; }
+.joy-hover-time { fill: var(--text); font: 600 11px var(--mono); font-feature-settings: normal; }
 
 .bar-hist { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 4px; height: 150px; align-items: end; padding-top: 8px; }
 .bar-hist.turn-hist { grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 8px; height: 140px; }

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { KeyboardEvent } from 'react'
+import type { KeyboardEvent, PointerEvent } from 'react'
 import { fmtCompact, fmtInt, fmtPct, fmtUSD } from '../format'
 import type { WrappedResponse } from '../types'
 import { Badge, Card, CodeBlock, Empty, HarnessBadge, Icon, ModelBadge } from './ui'
@@ -57,6 +57,7 @@ function moveChartFocus(event: KeyboardEvent<HTMLElement | SVGElement>) {
 function InteractiveJoyplot({ data }: { data: WrappedResponse }) {
   const [hoverDay, setHoverDay] = useState<string | null>(null)
   const [focusDay, setFocusDay] = useState<string | null>(null)
+  const [hoverMinute, setHoverMinute] = useState<number | null>(null)
   const container = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(920)
   const rows = data.joy
@@ -79,18 +80,19 @@ function InteractiveJoyplot({ data }: { data: WrappedResponse }) {
   const topPad = amp + 6
   const bottomPad = 28
   const height = topPad + Math.max(0, rows.length - 1) * rowStep + bottomPad
-  const ridges = useMemo(() => {
-    const maxValue = Math.max(0.5, ...rows.map(row => Math.max(...row)))
-    return rows.map((row, index) => {
+  const { maxValue, ridges } = useMemo(() => {
+    const maxVal = Math.max(0.5, ...rows.map(row => Math.max(...row)))
+    const items = rows.map((row, index) => {
       const baseY = topPad + index * rowStep
       const points = row.map((value, bin) => {
         const x = labelW + ((bin + 0.5) / row.length) * plotW
-        const y = baseY - (value / maxValue) * amp
+        const y = baseY - (value / maxVal) * amp
         return `${x.toFixed(1)},${y.toFixed(1)}`
       }).join(' L ')
       const closedLine = `M ${labelW},${baseY} L ${points} L ${labelW + plotW},${baseY}`
       return { baseY, area: `${closedLine} Z`, line: `M ${points}` }
     })
+    return { maxValue: maxVal, ridges: items }
   }, [rows, labelW, plotW, topPad, rowStep, amp])
 
   if (!hasRows) {
@@ -106,13 +108,58 @@ function InteractiveJoyplot({ data }: { data: WrappedResponse }) {
   const detail = (day: WrappedResponse['daily'][number], index: number) =>
     `Peak ${data.daily_peak[index].toFixed(1)} active agents · ${fmtInt(day.events)} responses · ${fmtInt(day.tokens)} tokens · ${fmtUSD(day.cost, 2)} list-price cost`
 
+  const updateHoverTime = (event: PointerEvent<SVGSVGElement>) => {
+    if (event.pointerType !== 'mouse') return
+    const rect = event.currentTarget.getBoundingClientRect()
+    if (rect.width <= 0) return
+    const svgX = ((event.clientX - rect.left) / rect.width) * width
+    if (svgX < labelW || svgX > labelW + plotW) {
+      setHoverMinute(null)
+      return
+    }
+    const frac = (svgX - labelW) / plotW
+    setHoverMinute(Math.min(1439, Math.max(0, Math.round(frac * 1440))))
+  }
+
+  const hoverX = hoverMinute !== null ? labelW + (hoverMinute / 1440) * plotW : null
+  const hoverLabel = hoverMinute !== null ? fmtMinuteClock(hoverMinute) : null
+  const pillW = 68
+  const pillH = 18
+  const pillY = height - pillH - 1
+  const pillX = hoverX !== null ? Math.min(Math.max(hoverX - pillW / 2, labelW), width - pillW - 2) : 0
+
+  let hoverSlotAgents: number | null = null
+  let hoverDotY: number | null = null
+  if (hoverMinute !== null && activeIndex >= 0 && rows[activeIndex]?.length) {
+    const row = rows[activeIndex]
+    const bin = Math.min(row.length - 1, Math.floor((hoverMinute / 1440) * row.length))
+    hoverSlotAgents = row[bin]
+    const f = (hoverMinute / 1440) * row.length - 0.5
+    const i0 = Math.max(0, Math.min(row.length - 1, Math.floor(f)))
+    const i1 = Math.max(0, Math.min(row.length - 1, Math.ceil(f)))
+    const t = Math.max(0, Math.min(1, f - i0))
+    const interp = row[i0] + (row[i1] - row[i0]) * t
+    hoverDotY = ridges[activeIndex].baseY - (interp / maxValue) * amp
+  }
+
   return (
     <div ref={container} className="joyplot-wrap">
       <div className="muted small">Estimated active agents in 5-minute windows · Local time</div>
       <div className="chart-readout">
-        {activeDay
-          ? <span><b>{activeDay.label}</b> · {detail(activeDay, activeIndex)}</span>
-          : <span className="muted">Hover, tap, or focus a day to see its totals.</span>}
+        {activeDay ? (
+          <span>
+            <b>{activeDay.label}</b>
+            {hoverLabel !== null && hoverSlotAgents !== null && (
+              <> · <b>{hoverLabel}</b> ({hoverSlotAgents > 0 ? `${hoverSlotAgents.toFixed(1)} active` : 'idle'})</>
+            )}
+            {' · '}
+            {detail(activeDay, activeIndex)}
+          </span>
+        ) : hoverLabel !== null ? (
+          <span><b>{hoverLabel}</b> · <span className="muted">Move over a day to inspect its totals.</span></span>
+        ) : (
+          <span className="muted">Hover, tap, or focus a day to see its totals.</span>
+        )}
       </div>
       <svg
         viewBox={`0 0 ${width} ${height}`}
@@ -120,6 +167,11 @@ function InteractiveJoyplot({ data }: { data: WrappedResponse }) {
         role="group"
         aria-label="Agent concurrency by day. Use arrow keys to inspect days."
         onKeyDown={moveChartFocus}
+        onPointerMove={updateHoverTime}
+        onPointerLeave={() => {
+          setHoverMinute(null)
+          setHoverDay(null)
+        }}
       >
         {JOYPLOT_HOURS.map((hr) => {
           const gx = labelW + (hr / 24) * plotW
@@ -170,6 +222,17 @@ function InteractiveJoyplot({ data }: { data: WrappedResponse }) {
             </g>
           )
         })}
+
+        {hoverX !== null && hoverLabel !== null && (
+          <g className="joy-hover" aria-hidden="true">
+            <line x1={hoverX} y1={4} x2={hoverX} y2={pillY} className="joy-hover-line" />
+            {hoverDotY !== null && <circle cx={hoverX} cy={hoverDotY} r={3} className="joy-hover-dot" />}
+            <rect x={pillX} y={pillY} width={pillW} height={pillH} rx={4} className="joy-hover-pill" />
+            <text x={pillX + pillW / 2} y={height - 6} textAnchor="middle" className="joy-hover-time">
+              {hoverLabel}
+            </text>
+          </g>
+        )}
       </svg>
     </div>
   )
