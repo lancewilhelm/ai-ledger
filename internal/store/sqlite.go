@@ -642,7 +642,7 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 			stmtMsg.Close()
 			return err
 		}
-		turnMsgsBySess := make(map[string][]protocol.MessageRecord)
+		turnMsgByID := make(map[string]protocol.MessageRecord)
 		for _, m := range bundle.Messages {
 			if _, err := stmtMsg.ExecContext(ctx,
 				m.ID, m.SessionID, m.Ordinal, m.NativeMessageID, m.ParentMessageID,
@@ -661,12 +661,18 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 				}
 			}
 			if m.Timestamp != nil && !m.Timestamp.IsZero() && (m.Role == "user" || m.Role == "assistant") {
-				turnMsgsBySess[m.SessionID] = append(turnMsgsBySess[m.SessionID], m)
+				turnMsgByID[m.ID] = m
+			} else {
+				delete(turnMsgByID, m.ID)
 			}
 		}
 		stmtMsg.Close()
 		stmtFTS.Close()
 
+		turnMsgsBySess := make(map[string][]protocol.MessageRecord)
+		for _, m := range turnMsgByID {
+			turnMsgsBySess[m.SessionID] = append(turnMsgsBySess[m.SessionID], m)
+		}
 		if len(turnMsgsBySess) > 0 {
 			stmtTurn, err := tx.PrepareContext(ctx, `
 				INSERT OR REPLACE INTO session_turns (session_id, ordinal, started_at, duration_ms, model)
@@ -676,7 +682,22 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 				return err
 			}
 			for sessID, msgs := range turnMsgsBySess {
-				sort.Slice(msgs, func(i, j int) bool { return msgs[i].Ordinal < msgs[j].Ordinal })
+				sort.Slice(msgs, func(i, j int) bool {
+					if msgs[i].Ordinal != msgs[j].Ordinal {
+						return msgs[i].Ordinal < msgs[j].Ordinal
+					}
+					if msgs[i].Role != msgs[j].Role {
+						return msgs[i].Role < msgs[j].Role
+					}
+					ti, tj := formatTime(*msgs[i].Timestamp), formatTime(*msgs[j].Timestamp)
+					if ti != tj {
+						return ti < tj
+					}
+					if msgs[i].Model != msgs[j].Model {
+						return msgs[i].Model < msgs[j].Model
+					}
+					return msgs[i].ID < msgs[j].ID
+				})
 				primaryModel := sessionPrimaryModel[sessID]
 				var (
 					turnOrd     int
@@ -745,15 +766,6 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 		if err != nil {
 			return err
 		}
-		type toolKey struct {
-			sessionID string
-			toolName  string
-		}
-		type toolAgg struct {
-			calls  int64
-			errors int64
-		}
-		toolCounts := make(map[toolKey]*toolAgg)
 		for _, tc := range bundle.ToolCalls {
 			if _, err := stmtTC.ExecContext(ctx,
 				tc.ID, tc.SessionID, tc.MessageID, tc.Ordinal, tc.CallID, tc.ToolName,
@@ -763,37 +775,24 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 				stmtTC.Close()
 				return fmt.Errorf("insert tool call %s: %w", tc.ID, err)
 			}
-			tn := tc.ToolName
-			if tn == "" {
-				tn = "unknown"
-			}
-			tk := toolKey{sessionID: tc.SessionID, toolName: tn}
-			agg := toolCounts[tk]
-			if agg == nil {
-				agg = &toolAgg{}
-				toolCounts[tk] = agg
-			}
-			agg.calls++
-			if tc.IsError {
-				agg.errors++
-			}
 		}
 		stmtTC.Close()
 
-		stmtSTC, err := tx.PrepareContext(ctx, `
+		// Derive session_tool_counts from stored tool_calls so INSERT OR REPLACE
+		// deduplication cannot cause rollup drift.
+		if _, err := tx.ExecContext(ctx, `
 			INSERT OR REPLACE INTO session_tool_counts (session_id, tool_name, call_count, error_count)
-			VALUES (?, ?, ?, ?)
-		`)
-		if err != nil {
-			return err
+			SELECT
+				session_id,
+				COALESCE(NULLIF(tool_name, ''), 'unknown') AS tool,
+				COUNT(*),
+				COALESCE(SUM(is_error), 0)
+			FROM tool_calls
+			WHERE session_id IN (SELECT value FROM json_each(?))
+			GROUP BY session_id, tool
+		`, string(sessionIDsJSON)); err != nil {
+			return fmt.Errorf("refresh session tool counts: %w", err)
 		}
-		for tk, agg := range toolCounts {
-			if _, err := stmtSTC.ExecContext(ctx, tk.sessionID, tk.toolName, agg.calls, agg.errors); err != nil {
-				stmtSTC.Close()
-				return fmt.Errorf("insert session tool count %s/%s: %w", tk.sessionID, tk.toolName, err)
-			}
-		}
-		stmtSTC.Close()
 	}
 
 	if len(bundle.Usage) > 0 {
@@ -825,26 +824,6 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 			stmtRaw.Close()
 			return err
 		}
-		type hourlyKey struct {
-			sessionID string
-			hourUTC   string
-			model     string
-			effort    string
-		}
-		type hourlyAgg struct {
-			deviceID     string
-			harness      string
-			eventCount   int64
-			apiCallCount int64
-			input        int64
-			cached       int64
-			cw5          int64
-			cw1          int64
-			output       int64
-			reasoning    int64
-			cost         float64
-		}
-		hourly := make(map[hourlyKey]*hourlyAgg)
 		for _, u := range bundle.Usage {
 			ts := u.Timestamp
 			if ts.IsZero() {
@@ -877,56 +856,42 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 					return fmt.Errorf("insert usage timing %s: %w", u.ID, err)
 				}
 			}
-			hk := hourlyKey{
-				sessionID: u.SessionID,
-				hourUTC:   ts.UTC().Truncate(time.Hour).Format("2006-01-02T15:00:00Z"),
-				model:     u.Model,
-				effort:    u.Effort,
-			}
-			ha := hourly[hk]
-			if ha == nil {
-				ha = &hourlyAgg{deviceID: u.DeviceID, harness: u.Harness}
-				hourly[hk] = ha
-			}
-			ha.eventCount++
-			if u.Harness != protocol.SourceZed {
-				ha.apiCallCount++
-			}
-			ha.input += u.InputTokens
-			ha.cached += u.CachedInputTokens
-			ha.cw5 += u.CacheWrite5mTokens
-			ha.cw1 += u.CacheWrite1hTokens
-			ha.output += u.OutputTokens
-			ha.reasoning += u.ReasoningTokens
-			ha.cost += u.EstimatedCostUSD
 		}
 		stmtUsage.Close()
 		stmtRaw.Close()
 		stmtTiming.Close()
 
-		if len(hourly) > 0 {
-			stmtHourly, err := tx.PrepareContext(ctx, `
-				INSERT OR REPLACE INTO session_usage_hourly (
-					session_id, hour_utc, device_id, harness, model, effort,
-					event_count, api_call_count,
-					input_tokens, cached_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
-					output_tokens, reasoning_tokens, estimated_cost_usd
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`)
-			if err != nil {
-				return err
-			}
-			for hk, ha := range hourly {
-				if _, err := stmtHourly.ExecContext(ctx,
-					hk.sessionID, hk.hourUTC, ha.deviceID, ha.harness, hk.model, hk.effort,
-					ha.eventCount, ha.apiCallCount,
-					ha.input, ha.cached, ha.cw5, ha.cw1, ha.output, ha.reasoning, ha.cost,
-				); err != nil {
-					stmtHourly.Close()
-					return fmt.Errorf("insert session_usage_hourly %s/%s: %w", hk.sessionID, hk.hourUTC, err)
-				}
-			}
-			stmtHourly.Close()
+		// Derive session_usage_hourly from stored usage_events so INSERT OR REPLACE
+		// deduplication cannot cause rollup drift.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR REPLACE INTO session_usage_hourly (
+				session_id, hour_utc, device_id, harness, model, effort,
+				event_count, api_call_count,
+				input_tokens, cached_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
+				output_tokens, reasoning_tokens, estimated_cost_usd
+			)
+			SELECT
+				u.session_id,
+				strftime('%Y-%m-%dT%H:00:00Z', u.timestamp) AS hour_utc,
+				MIN(u.device_id),
+				MIN(u.harness),
+				u.model,
+				u.effort,
+				COUNT(*),
+				COUNT(NULLIF(u.harness, 'zed')),
+				COALESCE(SUM(u.input_tokens), 0),
+				COALESCE(SUM(u.cached_input_tokens), 0),
+				COALESCE(SUM(u.cache_write_5m_tokens), 0),
+				COALESCE(SUM(u.cache_write_1h_tokens), 0),
+				COALESCE(SUM(u.output_tokens), 0),
+				COALESCE(SUM(u.reasoning_tokens), 0),
+				COALESCE(SUM(u.estimated_cost_usd), 0)
+			FROM usage_events u
+			WHERE u.session_id IN (SELECT value FROM json_each(?))
+			  AND u.timestamp != '' AND strftime('%Y-%m-%dT%H:00:00Z', u.timestamp) IS NOT NULL
+			GROUP BY u.session_id, hour_utc, u.model, u.effort
+		`, string(sessionIDsJSON)); err != nil {
+			return fmt.Errorf("refresh session_usage_hourly: %w", err)
 		}
 	}
 
@@ -2276,7 +2241,7 @@ func (s *SQLiteStore) ListUsageEventsForAnalytics(ctx context.Context, f QueryFi
 		JOIN sessions s ON s.id = u.session_id
 		JOIN devices d ON d.id = u.device_id
 		LEFT JOIN usage_event_timing t ON t.usage_event_id = u.id
-	`+whereU+` ORDER BY u.timestamp ASC`, argsU...)
+	`+whereU+` ORDER BY u.timestamp ASC, u.id ASC`, argsU...)
 	if err != nil {
 		return nil, err
 	}

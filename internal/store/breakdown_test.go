@@ -174,3 +174,86 @@ func TestRollupsMatchBoundaryAndSubHourQueries(t *testing.T) {
 		t.Fatalf("expected overview cost ~0.60 after recalculate, got %f", ovAfter.Totals.EstimatedCostUSD)
 	}
 }
+
+func TestDuplicateIDsAndDuplicateOrdinalsDoNotCorruptRollups(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenSQLite(filepath.Join(t.TempDir(), "dups.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	dev, err := st.CreateDevice(ctx, "dev-dup", "", "", "", "tok-dup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := protocol.RawFileRecord{DeviceID: dev.ID, Source: protocol.SourceCodex, RelPath: "dup.jsonl"}
+	if err := st.UpsertRawFile(ctx, &file); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(30 * time.Second)
+	t2 := t0.Add(2 * time.Minute)
+	t3 := t2.Add(45 * time.Second)
+
+	// Two turns where both user messages share ordinal 1 and duplicate usage/tool IDs appear in the same bundle.
+	bundle := &ParsedFileBundle{
+		Sessions: []protocol.SessionSummary{{
+			ID: "s-dup", NativeID: "s-dup", DeviceID: dev.ID, Harness: protocol.SourceCodex,
+			SourceFileID: file.ID, ModelPrimary: "gpt-6.2-sol", StartedAt: t0, EndedAt: &t3,
+		}},
+		Messages: []protocol.MessageRecord{
+			{ID: "m1", SessionID: "s-dup", Ordinal: 1, Role: "user", Timestamp: &t0},
+			{ID: "m2", SessionID: "s-dup", Ordinal: 2, Role: "assistant", Model: "gpt-6.2-sol", Timestamp: &t1},
+			{ID: "m3", SessionID: "s-dup", Ordinal: 1, Role: "user", Timestamp: &t2},
+			{ID: "m4", SessionID: "s-dup", Ordinal: 3, Role: "assistant", Model: "gpt-6.2-sol", Timestamp: &t3},
+		},
+		ToolCalls: []protocol.ToolCallRecord{
+			{ID: "tc-same", SessionID: "s-dup", Ordinal: 1, ToolName: "Bash", Timestamp: &t0},
+			{ID: "tc-same", SessionID: "s-dup", Ordinal: 1, ToolName: "Bash", IsError: true, Timestamp: &t0},
+		},
+		Usage: []protocol.UsageEventRecord{
+			{ID: "u-same", SessionID: "s-dup", DeviceID: dev.ID, Harness: protocol.SourceCodex, Model: "gpt-6.2-sol", Timestamp: t0, InputTokens: 100, EstimatedCostUSD: 0.10},
+			{ID: "u-same", SessionID: "s-dup", DeviceID: dev.ID, Harness: protocol.SourceCodex, Model: "gpt-6.2-sol", Timestamp: t0, InputTokens: 250, EstimatedCostUSD: 0.25},
+		},
+	}
+	if err := st.ReplaceFileParsedData(ctx, file.ID, bundle); err != nil {
+		t.Fatal(err)
+	}
+
+	// Duplicate u-same must keep only the final row (250 tokens, $0.25), not 350 / $0.35.
+	ov, err := st.GetOverview(ctx, QueryFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov.Totals.InputTokens != 250 || ov.Totals.APICallCount != 1 {
+		t.Fatalf("duplicate usage ID drifted rollup: got %+v", ov.Totals)
+	}
+
+	// Duplicate tc-same must keep 1 call with 1 error, not 2 calls.
+	tools, err := st.ListTopTools(ctx, QueryFilter{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tools) != 1 || tools[0].Calls != 1 || tools[0].Errors != 1 {
+		t.Fatalf("duplicate tool ID drifted rollup: got %+v", tools)
+	}
+
+	// Re-running migration v6 SQL on these duplicate-ordinal messages must produce identical turns.
+	v6SQL, err := embeddedMigrationsFS.ReadFile("migrations/0006_fix_session_turns.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, string(v6SQL)); err != nil {
+		t.Fatalf("exec v6 sql: %v", err)
+	}
+	turns, err := st.ListSessionTurns(ctx, QueryFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Ordered by (ordinal, role, timestamp): (1, user, t0), (1, user, t2), (2, asst, t1 < t2), (3, asst, t3 >= t2) -> 1 valid turn of 45s.
+	if len(turns) != 1 || turns[0].DurationMs != 45_000 {
+		t.Fatalf("expected 1 turn of 45000ms after v6 rebuild on duplicate ordinals, got %+v", turns)
+	}
+}
