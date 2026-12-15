@@ -81,3 +81,96 @@ func TestHarnessBreakdownIncludesSessionsWithoutUsage(t *testing.T) {
 		}
 	}
 }
+
+func TestRollupsMatchBoundaryAndSubHourQueries(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenSQLite(filepath.Join(t.TempDir(), "rollup.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	dev, err := st.CreateDevice(ctx, "dev-1", "", "", "", "tok-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := protocol.RawFileRecord{DeviceID: dev.ID, Source: protocol.SourceCodex, RelPath: "s1.jsonl"}
+	if err := st.UpsertRawFile(ctx, &file); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 11, 24, 10, 15, 0, 0, time.UTC)
+	t1 := time.Date(2026, 11, 24, 10, 45, 0, 0, time.UTC)
+	t2 := time.Date(2026, 11, 24, 11, 15, 0, 0, time.UTC)
+
+	bundle := &ParsedFileBundle{
+		Sessions: []protocol.SessionSummary{{
+			ID: "s1", NativeID: "s1", DeviceID: dev.ID, Harness: protocol.SourceCodex,
+			SourceFileID: file.ID, ProjectName: "ai-ledger", ModelPrimary: "gpt-6.2-sol",
+			StartedAt: t0, EndedAt: &t2, MessageCount: 4, ToolCallCount: 3, APICallCount: 2,
+			InputTokens: 300, OutputTokens: 100, EstimatedCostUSD: 0.30,
+		}},
+		Messages: []protocol.MessageRecord{
+			{ID: "m1", SessionID: "s1", Ordinal: 1, Role: "user", Timestamp: &t0},
+			{ID: "m2", SessionID: "s1", Ordinal: 2, Role: "assistant", Model: "gpt-6.2-sol", Timestamp: &t1},
+		},
+		ToolCalls: []protocol.ToolCallRecord{
+			{ID: "tc1", SessionID: "s1", Ordinal: 1, ToolName: "Bash", Timestamp: &t0},
+			{ID: "tc2", SessionID: "s1", Ordinal: 2, ToolName: "Bash", IsError: true, Timestamp: &t1},
+			{ID: "tc3", SessionID: "s1", Ordinal: 3, ToolName: "Read", Timestamp: &t2},
+		},
+		Usage: []protocol.UsageEventRecord{
+			{ID: "u1", SessionID: "s1", DeviceID: dev.ID, Harness: protocol.SourceCodex, Model: "gpt-6.2-sol", Effort: "high", Timestamp: t0, InputTokens: 100, OutputTokens: 50, EstimatedCostUSD: 0.10, RawUsageJSON: `{"a":1}`},
+			{ID: "u2", SessionID: "s1", DeviceID: dev.ID, Harness: protocol.SourceCodex, Model: "gpt-6.2-sol", Effort: "high", Timestamp: t2, InputTokens: 200, OutputTokens: 50, EstimatedCostUSD: 0.20, RawUsageJSON: `{"b":2}`},
+		},
+	}
+	if err := st.ReplaceFileParsedData(ctx, file.ID, bundle); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sub-hour boundary filter (10:30..11:30) should fall back to usage_events and exclude u1 (10:15).
+	subFrom := time.Date(2026, 11, 24, 10, 30, 0, 0, time.UTC)
+	ovSub, err := st.GetOverview(ctx, QueryFilter{From: &subFrom})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ovSub.Totals.InputTokens != 200 || ovSub.Totals.APICallCount != 1 {
+		t.Fatalf("sub-hour overview expected 200 input / 1 call, got %+v", ovSub.Totals)
+	}
+
+	// Straddling session in ListTopTools (from=10:30) should exclude tc1 (10:15) and keep tc2+tc3.
+	toolsSub, err := st.ListTopTools(ctx, QueryFilter{From: &subFrom}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolMap := map[string]protocol.WrappedToolRow{}
+	for _, r := range toolsSub {
+		toolMap[r.Tool] = r
+	}
+	if toolMap["Bash"].Calls != 1 || toolMap["Bash"].Errors != 1 || toolMap["Read"].Calls != 1 {
+		t.Fatalf("straddling ListTopTools mismatch: %+v", toolsSub)
+	}
+
+	// Precomputed session_turns should contain the 30-minute turn (10:15 -> 10:45).
+	turns, err := st.ListSessionTurns(ctx, QueryFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 1 || turns[0].DurationMs != 30*60*1000 || turns[0].Model != "gpt-6.2-sol" {
+		t.Fatalf("unexpected precomputed turns: %+v", turns)
+	}
+
+	// RecalculateCosts must keep session_usage_hourly in sync with usage_events.
+	if _, _, err := st.RecalculateCosts(ctx, func(_, _, _ string, _, _, _, _, _ int64, cur float64) (float64, bool) {
+		return cur * 2, true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ovAfter, err := st.GetOverview(ctx, QueryFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ovAfter.Totals.EstimatedCostUSD < 0.59 || ovAfter.Totals.EstimatedCostUSD > 0.61 {
+		t.Fatalf("expected overview cost ~0.60 after recalculate, got %f", ovAfter.Totals.EstimatedCostUSD)
+	}
+}

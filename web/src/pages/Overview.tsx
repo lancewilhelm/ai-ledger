@@ -184,18 +184,18 @@ export default function OverviewPage() {
   }, [filters.range])
 
   const fkey = JSON.stringify(filters)
-  const ov = useAsync<OverviewResponse>((s) => api.get('/api/overview', filterParams(filters), s), [fkey, refreshKey])
+  const ov = useAsync<OverviewResponse>(() => api.getCached('/api/overview', filterParams(filters), refreshKey), [fkey, refreshKey])
   const wr = useAsync<WrappedResponse>(
-    (s) => api.get('/api/wrapped', filterParams(filters, { tz_offset: tzOffsetMinutes() }), s),
+    () => api.getCached('/api/wrapped', filterParams(filters, { tz_offset: tzOffsetMinutes() }), refreshKey),
     [fkey, refreshKey],
   )
   const ts = useAsync<TimeseriesResponse & { from: Date | null; to: Date }>(
-    async (s) => {
+    async () => {
       // Resolve the range once so the chart's empty buckets match exactly what was queried.
       const now = Date.now()
       const bounds = rangeBounds(filters, now)
       const params = filterParams(filters, { bucket, group_by: groupBy === 'none' ? '' : groupBy, tz_offset: tzOffsetMinutes() }, bounds)
-      const res = await api.get<TimeseriesResponse>('/api/timeseries', params, s)
+      const res = await api.getCached<TimeseriesResponse>('/api/timeseries', params, refreshKey)
       const to = bounds.to && bounds.to.getTime() < now ? bounds.to : new Date(now)
       return { ...res, from: bounds.from, to }
     },

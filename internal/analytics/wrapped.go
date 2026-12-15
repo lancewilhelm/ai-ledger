@@ -18,10 +18,12 @@ const (
 
 // WrappedOptions configures windowing and timezone for BuildWrapped.
 type WrappedOptions struct {
-	From        *time.Time
-	To          *time.Time
-	TZOffsetMin int
-	MaxJoyDays  int // defaults to 31
+	From                *time.Time
+	To                  *time.Time
+	TZOffsetMin         int
+	MaxJoyDays          int // defaults to 31
+	PrecomputedTurns    []store.AnalyticsTurnRecord
+	UsePrecomputedTurns bool
 }
 
 // BuildWrapped computes the full Wrapped breakdown (concurrency joyplot, activity rhythm,
@@ -566,8 +568,12 @@ func BuildWrapped(
 		resp.Latency = resp.Latency[:16]
 	}
 
-	// Turn duration anatomy from message timestamps
-	resp.Turns = computeTurnSummary(turnInputs, w0, w1)
+	// Turn duration anatomy from precomputed session_turns (or raw message timestamps)
+	if opts.UsePrecomputedTurns || len(opts.PrecomputedTurns) > 0 {
+		resp.Turns = computeTurnSummaryFromPrecomputed(opts.PrecomputedTurns, w0, w1)
+	} else {
+		resp.Turns = computeTurnSummary(turnInputs, w0, w1)
+	}
 
 	// Subscription value & limit hits
 	lv := EstimateLimitValues(limitReadings, usage)
@@ -581,6 +587,30 @@ func BuildWrapped(
 
 func limitEventsToUsage(u []store.AnalyticsUsageRow) []store.AnalyticsUsageRow {
 	return u
+}
+
+func computeTurnSummaryFromPrecomputed(turns []store.AnalyticsTurnRecord, w0, w1 time.Time) *protocol.WrappedTurns {
+	if len(turns) == 0 {
+		return nil
+	}
+	var allDur []float64
+	byModel := make(map[string][]float64)
+	for _, t := range turns {
+		if t.StartedAt.Before(w0) || !t.StartedAt.Before(w1) {
+			continue
+		}
+		d := float64(t.DurationMs) / 1000.0
+		if d < 1.0 || d > 4*3600 {
+			continue
+		}
+		allDur = append(allDur, d)
+		m := t.Model
+		if m == "" {
+			m = "unknown"
+		}
+		byModel[m] = append(byModel[m], d)
+	}
+	return buildWrappedTurns(allDur, byModel)
 }
 
 func computeTurnSummary(inputs []store.AnalyticsTurnInput, w0, w1 time.Time) *protocol.WrappedTurns {
@@ -645,7 +675,10 @@ func computeTurnSummary(inputs []store.AnalyticsTurnInput, w0, w1 time.Time) *pr
 		}
 	}
 	flushTurn()
+	return buildWrappedTurns(allDur, byModel)
+}
 
+func buildWrappedTurns(allDur []float64, byModel map[string][]float64) *protocol.WrappedTurns {
 	if len(allDur) == 0 {
 		return nil
 	}

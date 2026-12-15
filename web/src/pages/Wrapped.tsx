@@ -60,7 +60,7 @@ export default function WrappedPage() {
   const fkey = JSON.stringify(filters)
 
   const res = useAsync<WrappedResponse>(
-    (s) => api.get('/api/wrapped', filterParams(filters, { tz_offset: tzOffsetMinutes() }), s),
+    () => api.getCached('/api/wrapped', filterParams(filters, { tz_offset: tzOffsetMinutes() }), refreshKey),
     [fkey, refreshKey],
   )
 

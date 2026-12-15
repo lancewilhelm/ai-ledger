@@ -71,6 +71,14 @@ type AnalyticsTurnInput struct {
 	Timestamp time.Time
 }
 
+// AnalyticsTurnRecord holds a precomputed turn duration from session_turns.
+type AnalyticsTurnRecord struct {
+	SessionID  string
+	StartedAt  time.Time
+	DurationMs int64
+	Model      string
+}
+
 // AnalyticsAllTime holds unfiltered lifetime totals for Wrapped comparisons.
 type AnalyticsAllTime struct {
 	First    *time.Time
@@ -124,9 +132,12 @@ type Store interface {
 
 	// Wrapped & Limit Analytics Queries
 	ListUsageEventsForAnalytics(ctx context.Context, f QueryFilter) ([]AnalyticsUsageRow, error)
+	GetLatestUsageTimestamp(ctx context.Context, f QueryFilter) (*time.Time, error)
+	GetEarliestLimitReadingTimestamp(ctx context.Context, to *time.Time) (*time.Time, error)
 	GetAllTimeTotals(ctx context.Context) (AnalyticsAllTime, error)
 	ListTopTools(ctx context.Context, f QueryFilter, limit int) ([]protocol.WrappedToolRow, error)
 	ListTurnInputs(ctx context.Context, f QueryFilter) ([]AnalyticsTurnInput, error)
+	ListSessionTurns(ctx context.Context, f QueryFilter) ([]AnalyticsTurnRecord, error)
 	ListLimitReadings(ctx context.Context, from, to *time.Time) ([]protocol.LimitReadingRecord, error)
 	ListLimitEvents(ctx context.Context, from, to *time.Time) ([]protocol.LimitEventRecord, error)
 }

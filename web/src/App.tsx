@@ -77,11 +77,14 @@ export default function App() {
   const [route, setRoute] = useState<Route>(parseHash)
   const [filters, setFilters] = useState<Filters>(loadFilters)
   const [refreshKey, setRefreshKey] = useState(0)
+  const [metaRefreshKey, setMetaRefreshKey] = useState(0)
   const [theme, setTheme] = usePersistentState<'dark' | 'light'>('ail-theme', defaultTheme())
   const [toasts, setToasts] = useState<Toast[]>([])
   const [navOpen, setNavOpen] = useState(false)
   const [liveState, setLiveState] = useState<'connecting' | 'live' | 'offline'>('connecting')
   const pendingRefreshRef = useRef(false)
+  const filtersRef = useRef(filters)
+  filtersRef.current = filters
   const [, setClockTick] = useState(0)
 
   useEffect(() => {
@@ -90,6 +93,8 @@ export default function App() {
   }, [])
 
   // Subscribe to Server-Sent Events so collector syncs refresh the dashboard automatically.
+  // Bursting ingest events are throttled (5s trailing) and skip heavy analytics reloads
+  // when viewing a closed historical custom range whose end date is in the past.
   useEffect(() => {
     if (typeof EventSource === 'undefined') {
       setLiveState('offline')
@@ -98,22 +103,78 @@ export default function App() {
     const es = new EventSource('/api/events')
     es.onopen = () => setLiveState('live')
     es.onerror = () => setLiveState('offline')
-    const onUpdate = () => {
-      if (document.visibilityState === 'visible') {
-        setRefreshKey((k) => k + 1)
-      } else {
+
+    const INGEST_THROTTLE_MS = 5000
+    let lastIngestRefresh = 0
+    let throttleTimer: ReturnType<typeof setTimeout> | null = null
+
+    const isClosedPastRange = () => {
+      const f = filtersRef.current
+      if (f.range !== 'custom' || !f.to) return false
+      return f.to < localDateInputValue(new Date())
+    }
+
+    const triggerRefresh = (immediate: boolean) => {
+      if (document.visibilityState !== 'visible') {
         pendingRefreshRef.current = true
+        return
+      }
+      if (!immediate && isClosedPastRange()) {
+        // Keep sidebar "Last updated" fresh without re-querying historical charts.
+        setMetaRefreshKey((k) => k + 1)
+        return
+      }
+      if (immediate) {
+        if (throttleTimer) {
+          clearTimeout(throttleTimer)
+          throttleTimer = null
+        }
+        lastIngestRefresh = Date.now()
+        setRefreshKey((k) => k + 1)
+        return
+      }
+      const elapsed = Date.now() - lastIngestRefresh
+      if (elapsed >= INGEST_THROTTLE_MS) {
+        lastIngestRefresh = Date.now()
+        setRefreshKey((k) => k + 1)
+      } else if (!throttleTimer) {
+        throttleTimer = setTimeout(() => {
+          throttleTimer = null
+          if (document.visibilityState !== 'visible') {
+            pendingRefreshRef.current = true
+            return
+          }
+          lastIngestRefresh = Date.now()
+          if (isClosedPastRange()) {
+            setMetaRefreshKey((k) => k + 1)
+          } else {
+            setRefreshKey((k) => k + 1)
+          }
+        }, INGEST_THROTTLE_MS - elapsed)
       }
     }
+
+    const onUpdate = (ev: Event) => {
+      let reason = 'ingest'
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data)
+        if (parsed && typeof parsed.reason === 'string') reason = parsed.reason
+      } catch {
+        /* ignore malformed payload */
+      }
+      triggerRefresh(reason !== 'ingest')
+    }
+
     es.addEventListener('update', onUpdate)
     const onVis = () => {
       if (document.visibilityState === 'visible' && pendingRefreshRef.current) {
         pendingRefreshRef.current = false
-        setRefreshKey((k) => k + 1)
+        triggerRefresh(true)
       }
     }
     document.addEventListener('visibilitychange', onVis)
     return () => {
+      if (throttleTimer) clearTimeout(throttleTimer)
       es.removeEventListener('update', onUpdate)
       es.close()
       document.removeEventListener('visibilitychange', onVis)
@@ -138,7 +199,7 @@ export default function App() {
     }
   }, [filters])
 
-  const opts = useAsync<FilterOptions>((s) => api.get('/api/filters', undefined, s), [refreshKey])
+  const opts = useAsync<FilterOptions>((s) => api.get('/api/filters', undefined, s), [refreshKey, metaRefreshKey])
 
   const setFilter = useCallback(<K extends keyof Filters>(k: K, v: Filters[K]) => {
     setFilters((f) => ({ ...f, [k]: v }))

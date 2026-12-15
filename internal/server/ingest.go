@@ -95,6 +95,7 @@ func (s *Server) handleIngestChunk(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "save raw file record: "+err.Error())
 		return
 	}
+	s.invalidateCache()
 
 	if syncParse {
 		if err := s.ParseFileNow(r.Context(), rec.ID); err != nil {
@@ -172,6 +173,7 @@ func (s *Server) handleIngestSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "save raw file record: "+err.Error())
 		return
 	}
+	s.invalidateCache()
 
 	if syncParse {
 		if err := s.ParseFileNow(r.Context(), rec.ID); err != nil {

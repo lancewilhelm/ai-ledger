@@ -43,6 +43,7 @@ type Server struct {
 	log     *slog.Logger
 	mux     *http.ServeMux
 	events  *eventHub
+	cache   *responseCache
 
 	// Async parse worker with deduplicated pending queue
 	parseMu      sync.Mutex
@@ -70,6 +71,7 @@ func New(cfg Config, st store.Store, arch *archive.Store, calc *pricing.Calculat
 		log:          cfg.Logger,
 		mux:          http.NewServeMux(),
 		events:       newEventHub(cfg.EventDebounce),
+		cache:        newResponseCache(defaultCacheTTL, defaultCacheMaxEntries),
 		parsePending: make(map[string]struct{}),
 		parseCh:      make(chan string, 4096),
 		stopCh:       make(chan struct{}),
@@ -104,7 +106,7 @@ func (s *Server) syncPricingOverrides(ctx context.Context) {
 
 // RecalculateUsageCosts updates usage_events and sessions costs from the current pricing calculator.
 func (s *Server) RecalculateUsageCosts(ctx context.Context) (updatedEvents int64, updatedSessions int64, err error) {
-	return s.store.RecalculateCosts(ctx, func(harness, model, serviceTier string, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64, currentCost float64) (float64, bool) {
+	updatedEvents, updatedSessions, err = s.store.RecalculateCosts(ctx, func(harness, model, serviceTier string, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64, currentCost float64) (float64, bool) {
 		if harness == protocol.SourceHermes {
 			if s.pricing.HasOverride(model) {
 				return s.pricing.EstimateCostWithTier(model, serviceTier, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
@@ -116,6 +118,16 @@ func (s *Server) RecalculateUsageCosts(ctx context.Context) (updatedEvents int64
 		}
 		return s.pricing.EstimateCostWithTier(model, serviceTier, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
 	})
+	if err == nil {
+		s.invalidateCache()
+	}
+	return updatedEvents, updatedSessions, err
+}
+
+func (s *Server) invalidateCache() {
+	if s.cache != nil {
+		s.cache.Invalidate()
+	}
 }
 
 // Close gracefully stops the background parser worker and closes SSE streams.
@@ -230,11 +242,13 @@ func (s *Server) ParseFileNow(ctx context.Context, fileID string) error {
 	})
 	if err != nil {
 		_ = s.store.MarkRawFileParseError(ctx, fileID, err.Error())
+		s.invalidateCache()
 		return err
 	}
 	if err := s.store.ReplaceFileParsedData(ctx, fileID, bundle); err != nil {
 		return err
 	}
+	s.invalidateCache()
 	if s.events != nil {
 		s.events.Notify("ingest")
 	}
@@ -355,6 +369,13 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeRawJSON(w http.ResponseWriter, status int, raw []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+	_, _ = w.Write([]byte{'\n'})
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

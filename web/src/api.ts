@@ -120,9 +120,45 @@ async function request<T>(method: string, path: string, body?: unknown, admin = 
   return data as T
 }
 
+const responseCache = new Map<string, { epoch: number; data: unknown }>()
+const inflightCache = new Map<string, Promise<unknown>>()
+const MAX_CLIENT_CACHE = 48
+
+function buildURL(path: string, params?: URLSearchParams): string {
+  return params && [...params.keys()].length ? `${path}?${params}` : path
+}
+
 export const api = {
   get: <T>(path: string, params?: URLSearchParams, signal?: AbortSignal) =>
-    request<T>('GET', params && [...params.keys()].length ? `${path}?${params}` : path, undefined, false, signal),
+    request<T>('GET', buildURL(path, params), undefined, false, signal),
+  getCached: <T>(path: string, params: URLSearchParams | undefined, epoch: number): Promise<T> => {
+    const url = buildURL(path, params)
+    const hit = responseCache.get(url)
+    if (hit && hit.epoch === epoch) {
+      return Promise.resolve(hit.data as T)
+    }
+    const cacheKey = `${epoch}:${url}`
+    const existing = inflightCache.get(cacheKey)
+    if (existing) {
+      return existing as Promise<T>
+    }
+    const p = request<T>('GET', url, undefined, false)
+      .then((data) => {
+        if (responseCache.size >= MAX_CLIENT_CACHE) {
+          for (const [k, v] of responseCache) {
+            if (v.epoch !== epoch) responseCache.delete(k)
+          }
+          if (responseCache.size >= MAX_CLIENT_CACHE) responseCache.clear()
+        }
+        responseCache.set(url, { epoch, data })
+        return data
+      })
+      .finally(() => {
+        inflightCache.delete(cacheKey)
+      })
+    inflightCache.set(cacheKey, p)
+    return p
+  },
   adminPost: <T>(path: string, body: unknown = {}) => request<T>('POST', path, body, true),
   adminPut: <T>(path: string, body: unknown = {}) => request<T>('PUT', path, body, true),
   adminDelete: <T>(path: string) => request<T>('DELETE', path, undefined, true),

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,8 +20,10 @@ import (
 var ErrNotFound = errors.New("not found")
 
 // SQLiteStore implements Store backed by a single SQLite database in WAL mode.
+// Writes serialize on db (1 connection) while reads run concurrently on readDB.
 type SQLiteStore struct {
 	db              *sql.DB
+	readDB          *sql.DB
 	migrationResult MigrationResult
 }
 
@@ -33,13 +36,16 @@ func OpenSQLite(dbPath string) (*SQLiteStore, error) {
 	}
 	dsn := dbPath
 	if dbPath != ":memory:" {
-		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(ON)", dbPath)
+		dsn = fmt.Sprintf(
+			"file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(ON)&_pragma=cache_size(-64000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)",
+			dbPath,
+		)
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	// Single connection eliminates write contention in SQLite WAL mode.
+	// Single writer connection eliminates SQLITE_BUSY write contention in WAL mode.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
@@ -48,20 +54,55 @@ func OpenSQLite(dbPath string) (*SQLiteStore, error) {
 		return nil, err
 	}
 	if dbPath == ":memory:" {
-		_, _ = db.Exec(`PRAGMA foreign_keys = ON;`)
+		_, _ = db.Exec(`PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;`)
 	}
-	s := &SQLiteStore{db: db}
+	s := &SQLiteStore{db: db, readDB: db}
 	res, err := s.migrate(context.Background(), dbPath)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
 	s.migrationResult = res
+
+	if dbPath != ":memory:" {
+		readDSN := fmt.Sprintf(
+			"file:%s?mode=ro&_pragma=busy_timeout(10000)&_pragma=query_only(ON)&_pragma=cache_size(-32000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)",
+			dbPath,
+		)
+		rdb, err := sql.Open("sqlite", readDSN)
+		if err != nil {
+			db.Close()
+			return nil, fmt.Errorf("open sqlite reader pool: %w", err)
+		}
+		rdb.SetMaxOpenConns(4)
+		rdb.SetMaxIdleConns(4)
+		if err := rdb.Ping(); err != nil {
+			rdb.Close()
+			db.Close()
+			return nil, fmt.Errorf("ping sqlite reader pool: %w", err)
+		}
+		s.readDB = rdb
+	}
 	return s, nil
 }
 
+func (s *SQLiteStore) reader() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
 func (s *SQLiteStore) Close() error {
-	return s.db.Close()
+	var rErr error
+	if s.readDB != nil && s.readDB != s.db {
+		rErr = s.readDB.Close()
+	}
+	wErr := s.db.Close()
+	if wErr != nil {
+		return wErr
+	}
+	return rErr
 }
 
 func formatTime(t time.Time) string {
@@ -129,7 +170,7 @@ func (s *SQLiteStore) CreateDevice(ctx context.Context, name, hostname, osName, 
 }
 
 func (s *SQLiteStore) AuthenticateDevice(ctx context.Context, tokenHash string) (*protocol.DeviceInfo, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.reader().QueryRowContext(ctx, `
 		SELECT id, name, hostname, os, arch, created_at, last_seen_at, revoked_at
 		FROM devices WHERE token_hash = ?
 	`, tokenHash)
@@ -176,15 +217,32 @@ func (s *SQLiteStore) RevokeDevice(ctx context.Context, deviceID string) error {
 }
 
 func (s *SQLiteStore) ListDevices(ctx context.Context) ([]protocol.DeviceInfo, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT
 			d.id, d.name, d.hostname, d.os, d.arch, d.created_at, d.last_seen_at, d.revoked_at,
-			COALESCE((SELECT COUNT(*) FROM raw_files rf WHERE rf.device_id = d.id), 0) AS file_count,
-			COALESCE((SELECT SUM(byte_size) FROM raw_files rf WHERE rf.device_id = d.id), 0) AS archive_bytes,
-			COALESCE((SELECT COUNT(*) FROM sessions se WHERE se.device_id = d.id), 0) AS session_count,
-			COALESCE((SELECT SUM(u.input_tokens + u.cached_input_tokens + u.cache_write_5m_tokens + u.cache_write_1h_tokens + u.output_tokens) FROM usage_events u WHERE u.device_id = d.id), 0) AS total_tokens,
-			COALESCE((SELECT SUM(u.estimated_cost_usd) FROM usage_events u WHERE u.device_id = d.id), 0) AS estimated_cost
+			COALESCE(rf.file_count, 0) AS file_count,
+			COALESCE(rf.archive_bytes, 0) AS archive_bytes,
+			COALESCE(se.session_count, 0) AS session_count,
+			COALESCE(u.total_tokens, 0) AS total_tokens,
+			COALESCE(u.estimated_cost, 0) AS estimated_cost
 		FROM devices d
+		LEFT JOIN (
+			SELECT device_id, COUNT(*) AS file_count, COALESCE(SUM(byte_size), 0) AS archive_bytes
+			FROM raw_files
+			GROUP BY device_id
+		) rf ON rf.device_id = d.id
+		LEFT JOIN (
+			SELECT device_id, COUNT(*) AS session_count
+			FROM sessions
+			GROUP BY device_id
+		) se ON se.device_id = d.id
+		LEFT JOIN (
+			SELECT device_id,
+			       COALESCE(SUM(input_tokens + cached_input_tokens + cache_write_5m_tokens + cache_write_1h_tokens + output_tokens), 0) AS total_tokens,
+			       COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost
+			FROM session_usage_hourly
+			GROUP BY device_id
+		) u ON u.device_id = d.id
 		ORDER BY d.created_at ASC
 	`)
 	if err != nil {
@@ -214,7 +272,7 @@ func (s *SQLiteStore) ListDevices(ctx context.Context) ([]protocol.DeviceInfo, e
 // --- Raw Files ---
 
 func (s *SQLiteStore) GetRawFileByKey(ctx context.Context, deviceID, source, relPath string) (*protocol.RawFileRecord, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.reader().QueryRowContext(ctx, `
 		SELECT id, device_id, source, rel_path, file_kind, archive_path, byte_size, sha256, header_sha256,
 		       parse_status, parse_error, parsed_at, created_at, updated_at
 		FROM raw_files WHERE device_id = ? AND source = ? AND rel_path = ?
@@ -223,7 +281,7 @@ func (s *SQLiteStore) GetRawFileByKey(ctx context.Context, deviceID, source, rel
 }
 
 func (s *SQLiteStore) GetRawFileByID(ctx context.Context, fileID string) (*protocol.RawFileRecord, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.reader().QueryRowContext(ctx, `
 		SELECT id, device_id, source, rel_path, file_kind, archive_path, byte_size, sha256, header_sha256,
 		       parse_status, parse_error, parsed_at, created_at, updated_at
 		FROM raw_files WHERE id = ?
@@ -282,9 +340,9 @@ func (s *SQLiteStore) UpsertRawFile(ctx context.Context, rec *protocol.RawFileRe
 		return err
 	}
 	// Ensure rec.ID matches the existing row's ID on conflict
-	existing, err := s.GetRawFileByKey(ctx, rec.DeviceID, rec.Source, rec.RelPath)
-	if err == nil {
-		rec.ID = existing.ID
+	var existingID string
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM raw_files WHERE device_id = ? AND source = ? AND rel_path = ?`, rec.DeviceID, rec.Source, rec.RelPath).Scan(&existingID); err == nil && existingID != "" {
+		rec.ID = existingID
 	}
 	return nil
 }
@@ -323,12 +381,12 @@ func (s *SQLiteStore) ListRawFiles(ctx context.Context, deviceID, source, status
 	}
 
 	var total int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM raw_files rf JOIN devices d ON d.id = rf.device_id`+whereSQL, args...).Scan(&total); err != nil {
+	if err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM raw_files rf JOIN devices d ON d.id = rf.device_id`+whereSQL, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
 	qArgs := append(append([]any{}, args...), limit, offset)
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT rf.id, rf.device_id, d.name, rf.source, rf.rel_path, rf.file_kind, rf.archive_path,
 		       rf.byte_size, rf.sha256, rf.header_sha256, rf.parse_status, rf.parse_error,
 		       rf.parsed_at, rf.created_at, rf.updated_at
@@ -363,7 +421,7 @@ func (s *SQLiteStore) ListRawFiles(ctx context.Context, deviceID, source, status
 }
 
 func (s *SQLiteStore) ListAllRawFiles(ctx context.Context) ([]protocol.RawFileRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, device_id, source, rel_path, file_kind, archive_path, byte_size, sha256, header_sha256,
 		       parse_status, parse_error, parsed_at, created_at, updated_at
 		FROM raw_files
@@ -560,6 +618,11 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 		stmtSess.Close()
 	}
 
+	sessionPrimaryModel := make(map[string]string, len(bundle.Sessions))
+	for _, sess := range bundle.Sessions {
+		sessionPrimaryModel[sess.ID] = sess.ModelPrimary
+	}
+
 	if len(bundle.Messages) > 0 {
 		stmtMsg, err := tx.PrepareContext(ctx, `
 			INSERT OR REPLACE INTO messages (
@@ -579,6 +642,7 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 			stmtMsg.Close()
 			return err
 		}
+		turnMsgsBySess := make(map[string][]protocol.MessageRecord)
 		for _, m := range bundle.Messages {
 			if _, err := stmtMsg.ExecContext(ctx,
 				m.ID, m.SessionID, m.Ordinal, m.NativeMessageID, m.ParentMessageID,
@@ -596,9 +660,79 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 					return fmt.Errorf("insert fts %s: %w", m.ID, err)
 				}
 			}
+			if m.Timestamp != nil && !m.Timestamp.IsZero() && (m.Role == "user" || m.Role == "assistant") {
+				turnMsgsBySess[m.SessionID] = append(turnMsgsBySess[m.SessionID], m)
+			}
 		}
 		stmtMsg.Close()
 		stmtFTS.Close()
+
+		if len(turnMsgsBySess) > 0 {
+			stmtTurn, err := tx.PrepareContext(ctx, `
+				INSERT OR REPLACE INTO session_turns (session_id, ordinal, started_at, duration_ms, model)
+				VALUES (?, ?, ?, ?, ?)
+			`)
+			if err != nil {
+				return err
+			}
+			for sessID, msgs := range turnMsgsBySess {
+				sort.Slice(msgs, func(i, j int) bool { return msgs[i].Ordinal < msgs[j].Ordinal })
+				primaryModel := sessionPrimaryModel[sessID]
+				var (
+					turnOrd     int
+					turnStart   time.Time
+					turnLastEnd time.Time
+					turnModel   string
+					asstCount   int
+				)
+				flush := func() error {
+					if turnStart.IsZero() || asstCount == 0 || !turnLastEnd.After(turnStart) {
+						return nil
+					}
+					durMs := turnLastEnd.Sub(turnStart).Milliseconds()
+					if durMs < 1000 || durMs > 4*3600*1000 {
+						return nil
+					}
+					turnOrd++
+					m := turnModel
+					if m == "" {
+						m = primaryModel
+					}
+					_, err := stmtTurn.ExecContext(ctx, sessID, turnOrd, formatTime(turnStart), durMs, m)
+					return err
+				}
+				for _, m := range msgs {
+					ts := *m.Timestamp
+					if m.Role == "user" {
+						if err := flush(); err != nil {
+							stmtTurn.Close()
+							return fmt.Errorf("insert session turn %s: %w", sessID, err)
+						}
+						turnStart = ts
+						turnLastEnd = time.Time{}
+						turnModel = ""
+						asstCount = 0
+					} else if m.Role == "assistant" && !turnStart.IsZero() && !ts.Before(turnStart) {
+						asstCount++
+						if ts.After(turnLastEnd) {
+							turnLastEnd = ts
+						}
+						if turnModel == "" {
+							if m.Model != "" {
+								turnModel = m.Model
+							} else if primaryModel != "" {
+								turnModel = primaryModel
+							}
+						}
+					}
+				}
+				if err := flush(); err != nil {
+					stmtTurn.Close()
+					return fmt.Errorf("insert session turn %s: %w", sessID, err)
+				}
+			}
+			stmtTurn.Close()
+		}
 	}
 
 	if len(bundle.ToolCalls) > 0 {
@@ -611,6 +745,15 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 		if err != nil {
 			return err
 		}
+		type toolKey struct {
+			sessionID string
+			toolName  string
+		}
+		type toolAgg struct {
+			calls  int64
+			errors int64
+		}
+		toolCounts := make(map[toolKey]*toolAgg)
 		for _, tc := range bundle.ToolCalls {
 			if _, err := stmtTC.ExecContext(ctx,
 				tc.ID, tc.SessionID, tc.MessageID, tc.Ordinal, tc.CallID, tc.ToolName,
@@ -620,8 +763,37 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 				stmtTC.Close()
 				return fmt.Errorf("insert tool call %s: %w", tc.ID, err)
 			}
+			tn := tc.ToolName
+			if tn == "" {
+				tn = "unknown"
+			}
+			tk := toolKey{sessionID: tc.SessionID, toolName: tn}
+			agg := toolCounts[tk]
+			if agg == nil {
+				agg = &toolAgg{}
+				toolCounts[tk] = agg
+			}
+			agg.calls++
+			if tc.IsError {
+				agg.errors++
+			}
 		}
 		stmtTC.Close()
+
+		stmtSTC, err := tx.PrepareContext(ctx, `
+			INSERT OR REPLACE INTO session_tool_counts (session_id, tool_name, call_count, error_count)
+			VALUES (?, ?, ?, ?)
+		`)
+		if err != nil {
+			return err
+		}
+		for tk, agg := range toolCounts {
+			if _, err := stmtSTC.ExecContext(ctx, tk.sessionID, tk.toolName, agg.calls, agg.errors); err != nil {
+				stmtSTC.Close()
+				return fmt.Errorf("insert session tool count %s/%s: %w", tk.sessionID, tk.toolName, err)
+			}
+		}
+		stmtSTC.Close()
 	}
 
 	if len(bundle.Usage) > 0 {
@@ -631,9 +803,17 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 				input_tokens, cached_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
 				output_tokens, reasoning_tokens, web_search_requests, web_fetch_requests,
 				context_window, effort, service_tier, estimated_cost_usd, raw_usage_json
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
 		`)
 		if err != nil {
+			return err
+		}
+		stmtRaw, err := tx.PrepareContext(ctx, `
+			INSERT OR REPLACE INTO usage_event_raw (usage_event_id, raw_usage_json)
+			VALUES (?, ?)
+		`)
+		if err != nil {
+			stmtUsage.Close()
 			return err
 		}
 		stmtTiming, err := tx.PrepareContext(ctx, `
@@ -642,8 +822,29 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 		`)
 		if err != nil {
 			stmtUsage.Close()
+			stmtRaw.Close()
 			return err
 		}
+		type hourlyKey struct {
+			sessionID string
+			hourUTC   string
+			model     string
+			effort    string
+		}
+		type hourlyAgg struct {
+			deviceID     string
+			harness      string
+			eventCount   int64
+			apiCallCount int64
+			input        int64
+			cached       int64
+			cw5          int64
+			cw1          int64
+			output       int64
+			reasoning    int64
+			cost         float64
+		}
+		hourly := make(map[hourlyKey]*hourlyAgg)
 		for _, u := range bundle.Usage {
 			ts := u.Timestamp
 			if ts.IsZero() {
@@ -653,22 +854,80 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 				u.ID, u.SessionID, u.DeviceID, u.Harness, u.Model, u.RequestID, formatTime(ts),
 				u.InputTokens, u.CachedInputTokens, u.CacheWrite5mTokens, u.CacheWrite1hTokens,
 				u.OutputTokens, u.ReasoningTokens, u.WebSearchRequests, u.WebFetchRequests,
-				u.ContextWindow, u.Effort, u.ServiceTier, u.EstimatedCostUSD, u.RawUsageJSON,
+				u.ContextWindow, u.Effort, u.ServiceTier, u.EstimatedCostUSD,
 			); err != nil {
 				stmtUsage.Close()
+				stmtRaw.Close()
 				stmtTiming.Close()
 				return fmt.Errorf("insert usage %s: %w", u.ID, err)
+			}
+			if u.RawUsageJSON != "" {
+				if _, err := stmtRaw.ExecContext(ctx, u.ID, u.RawUsageJSON); err != nil {
+					stmtUsage.Close()
+					stmtRaw.Close()
+					stmtTiming.Close()
+					return fmt.Errorf("insert usage raw %s: %w", u.ID, err)
+				}
 			}
 			if u.WaitMs > 0 || u.TTFTMs > 0 || u.ThinkMs > 0 {
 				if _, err := stmtTiming.ExecContext(ctx, u.ID, u.WaitMs, u.TTFTMs, u.ThinkMs); err != nil {
 					stmtUsage.Close()
+					stmtRaw.Close()
 					stmtTiming.Close()
 					return fmt.Errorf("insert usage timing %s: %w", u.ID, err)
 				}
 			}
+			hk := hourlyKey{
+				sessionID: u.SessionID,
+				hourUTC:   ts.UTC().Truncate(time.Hour).Format("2006-01-02T15:00:00Z"),
+				model:     u.Model,
+				effort:    u.Effort,
+			}
+			ha := hourly[hk]
+			if ha == nil {
+				ha = &hourlyAgg{deviceID: u.DeviceID, harness: u.Harness}
+				hourly[hk] = ha
+			}
+			ha.eventCount++
+			if u.Harness != protocol.SourceZed {
+				ha.apiCallCount++
+			}
+			ha.input += u.InputTokens
+			ha.cached += u.CachedInputTokens
+			ha.cw5 += u.CacheWrite5mTokens
+			ha.cw1 += u.CacheWrite1hTokens
+			ha.output += u.OutputTokens
+			ha.reasoning += u.ReasoningTokens
+			ha.cost += u.EstimatedCostUSD
 		}
 		stmtUsage.Close()
+		stmtRaw.Close()
 		stmtTiming.Close()
+
+		if len(hourly) > 0 {
+			stmtHourly, err := tx.PrepareContext(ctx, `
+				INSERT OR REPLACE INTO session_usage_hourly (
+					session_id, hour_utc, device_id, harness, model, effort,
+					event_count, api_call_count,
+					input_tokens, cached_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
+					output_tokens, reasoning_tokens, estimated_cost_usd
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`)
+			if err != nil {
+				return err
+			}
+			for hk, ha := range hourly {
+				if _, err := stmtHourly.ExecContext(ctx,
+					hk.sessionID, hk.hourUTC, ha.deviceID, ha.harness, hk.model, hk.effort,
+					ha.eventCount, ha.apiCallCount,
+					ha.input, ha.cached, ha.cw5, ha.cw1, ha.output, ha.reasoning, ha.cost,
+				); err != nil {
+					stmtHourly.Close()
+					return fmt.Errorf("insert session_usage_hourly %s/%s: %w", hk.sessionID, hk.hourUTC, err)
+				}
+			}
+			stmtHourly.Close()
+		}
 	}
 
 	if len(bundle.RateLimits) > 0 {
@@ -768,6 +1027,59 @@ func (s *SQLiteStore) ReplaceFileParsedData(ctx context.Context, fileID string, 
 
 // --- Analytics Queries ---
 
+func isHourAlignedFilter(f QueryFilter) bool {
+	if f.From != nil {
+		t := f.From.UTC()
+		if t.Minute() != 0 || t.Second() != 0 || t.Nanosecond() != 0 {
+			return false
+		}
+	}
+	if f.To != nil {
+		t := f.To.UTC()
+		if t.Minute() != 59 || t.Second() != 59 || t.Nanosecond() < 999_000_000 {
+			return false
+		}
+	}
+	return true
+}
+
+func formatHourUTC(t time.Time) string {
+	return t.UTC().Truncate(time.Hour).Format("2006-01-02T15:00:00Z")
+}
+
+func buildHourlyWhere(f QueryFilter) (string, []any) {
+	var conds []string
+	var args []any
+	if f.From != nil {
+		conds = append(conds, "u.hour_utc >= ?")
+		args = append(args, formatHourUTC(*f.From))
+	}
+	if f.To != nil {
+		conds = append(conds, "u.hour_utc <= ?")
+		args = append(args, formatHourUTC(*f.To))
+	}
+	if f.Device != "" {
+		conds = append(conds, "(u.device_id = ? OR d.name = ?)")
+		args = append(args, f.Device, f.Device)
+	}
+	if f.Harness != "" {
+		conds = append(conds, "u.harness = ?")
+		args = append(args, f.Harness)
+	}
+	if f.Model != "" {
+		conds = append(conds, "u.model = ?")
+		args = append(args, f.Model)
+	}
+	if f.Project != "" {
+		conds = append(conds, "s.project_name = ?")
+		args = append(args, f.Project)
+	}
+	if len(conds) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
 func buildUsageWhere(f QueryFilter) (string, []any) {
 	var conds []string
 	var args []any
@@ -852,14 +1164,118 @@ func calcCacheHitRate(input, cached, cw5, cw1 int64) float64 {
 const usageCallSource = "NULLIF(u.harness, '" + protocol.SourceZed + "')"
 const usageCallCount = "COUNT(" + usageCallSource + ")"
 
-func (s *SQLiteStore) GetOverview(ctx context.Context, f QueryFilter) (*protocol.OverviewResponse, error) {
-	whereU, argsU := buildUsageWhere(f)
-	var agg protocol.UsageAggregate
+type breakdownAcc struct {
+	key, label string
+	sessions   map[string]struct{}
+	apiCalls   int64
+	input      int64
+	cached     int64
+	cw5        int64
+	cw1        int64
+	output     int64
+	reasoning  int64
+	cost       float64
+}
 
-	err := s.db.QueryRowContext(ctx, `
+func addBreakdownRow(m map[string]*breakdownAcc, key, label, sessionID string, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT int64, cost float64) {
+	a := m[key]
+	if a == nil {
+		a = &breakdownAcc{
+			key:      key,
+			label:    label,
+			sessions: make(map[string]struct{}),
+		}
+		m[key] = a
+	}
+	if sessionID != "" {
+		a.sessions[sessionID] = struct{}{}
+	}
+	a.apiCalls += apiCalls
+	a.input += inT
+	a.cached += cachedT
+	a.cw5 += cw5T
+	a.cw1 += cw1T
+	a.output += outT
+	a.reasoning += reasonT
+	a.cost += cost
+}
+
+func finalizeBreakdown(m map[string]*breakdownAcc, limit int) []protocol.BreakdownRow {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]protocol.BreakdownRow, 0, len(m))
+	var totalCost float64
+	for _, a := range m {
+		r := protocol.BreakdownRow{
+			Key:                a.key,
+			Label:              a.label,
+			SessionCount:       int64(len(a.sessions)),
+			APICallCount:       a.apiCalls,
+			InputTokens:        a.input,
+			CachedInputTokens:  a.cached,
+			CacheWrite5mTokens: a.cw5,
+			CacheWrite1hTokens: a.cw1,
+			OutputTokens:       a.output,
+			ReasoningTokens:    a.reasoning,
+			TotalTokens:        a.input + a.cached + a.cw5 + a.cw1 + a.output,
+			CacheHitRate:       calcCacheHitRate(a.input, a.cached, a.cw5, a.cw1),
+			EstimatedCostUSD:   a.cost,
+		}
+		totalCost += r.EstimatedCostUSD
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].EstimatedCostUSD != out[j].EstimatedCostUSD {
+			return out[i].EstimatedCostUSD > out[j].EstimatedCostUSD
+		}
+		ti := out[i].InputTokens + out[i].CachedInputTokens + out[i].OutputTokens
+		tj := out[j].InputTokens + out[j].CachedInputTokens + out[j].OutputTokens
+		if ti != tj {
+			return ti > tj
+		}
+		return out[i].Key < out[j].Key
+	})
+	if totalCost > 0 {
+		for i := range out {
+			out[i].CostShare = out[i].EstimatedCostUSD / totalCost
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func (s *SQLiteStore) GetOverview(ctx context.Context, f QueryFilter) (*protocol.OverviewResponse, error) {
+	var (
+		usageTable string
+		callExpr   string
+		whereU     string
+		argsU      []any
+	)
+	if isHourAlignedFilter(f) {
+		usageTable = "session_usage_hourly"
+		callExpr = "COALESCE(SUM(u.api_call_count), 0)"
+		whereU, argsU = buildHourlyWhere(f)
+	} else {
+		usageTable = "usage_events"
+		callExpr = usageCallCount
+		whereU, argsU = buildUsageWhere(f)
+	}
+
+	// Single pass over usage rollup (or usage_events for sub-hour filters) computes
+	// Totals and all 5 Breakdowns without rescanning 6 times.
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT
-			COUNT(DISTINCT u.session_id),
-			`+usageCallCount+`,
+			u.session_id,
+			u.harness,
+			COALESCE(NULLIF(u.model, ''), 'unknown'),
+			u.device_id,
+			d.name,
+			COALESCE(NULLIF(s.project_name, ''), '(no project)'),
+			COALESCE(NULLIF(u.effort, ''), 'not logged'),
+			`+callExpr+`,
 			COALESCE(SUM(u.input_tokens), 0),
 			COALESCE(SUM(u.cached_input_tokens), 0),
 			COALESCE(SUM(u.cache_write_5m_tokens), 0),
@@ -867,30 +1283,93 @@ func (s *SQLiteStore) GetOverview(ctx context.Context, f QueryFilter) (*protocol
 			COALESCE(SUM(u.output_tokens), 0),
 			COALESCE(SUM(u.reasoning_tokens), 0),
 			COALESCE(SUM(u.estimated_cost_usd), 0)
-		FROM usage_events u
+		FROM `+usageTable+` u
 		JOIN sessions s ON s.id = u.session_id
 		JOIN devices d ON d.id = u.device_id
-	`+whereU, argsU...).Scan(
-		&agg.SessionCount, &agg.APICallCount,
-		&agg.InputTokens, &agg.CachedInputTokens, &agg.CacheWrite5mTokens, &agg.CacheWrite1hTokens,
-		&agg.OutputTokens, &agg.ReasoningTokens, &agg.EstimatedCostUSD,
-	)
+	`+whereU+`
+		GROUP BY u.session_id, u.harness, u.model, u.device_id, d.name, s.project_name, u.effort
+	`, argsU...)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 
+	var agg protocol.UsageAggregate
+	usageSessions := make(map[string]struct{})
+	harnessMap := make(map[string]*breakdownAcc)
+	modelMap := make(map[string]*breakdownAcc)
+	deviceMap := make(map[string]*breakdownAcc)
+	projectMap := make(map[string]*breakdownAcc)
+	effortMap := make(map[string]*breakdownAcc)
+
+	for rows.Next() {
+		var (
+			sessID, harness, model, devID, devName, project, effort string
+			apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT       int64
+			cost                                                    float64
+		)
+		if err := rows.Scan(
+			&sessID, &harness, &model, &devID, &devName, &project, &effort,
+			&apiCalls, &inT, &cachedT, &cw5T, &cw1T, &outT, &reasonT, &cost,
+		); err != nil {
+			return nil, err
+		}
+		usageSessions[sessID] = struct{}{}
+		agg.APICallCount += apiCalls
+		agg.InputTokens += inT
+		agg.CachedInputTokens += cachedT
+		agg.CacheWrite5mTokens += cw5T
+		agg.CacheWrite1hTokens += cw1T
+		agg.OutputTokens += outT
+		agg.ReasoningTokens += reasonT
+		agg.EstimatedCostUSD += cost
+
+		addBreakdownRow(harnessMap, harness, harness, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost)
+		addBreakdownRow(modelMap, model, model, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost)
+		addBreakdownRow(deviceMap, devID, devName, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost)
+		addBreakdownRow(projectMap, project, project, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost)
+		addBreakdownRow(effortMap, effort, effort, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	agg.SessionCount = int64(len(usageSessions))
+
+	// Fetch matching sessions once for message/tool/reported-cost totals AND to include
+	// transcript-only sessions (e.g. VS Code Chat) in the harness breakdown.
 	whereS, argsS := buildSessionWhere(f)
-	var sessCountAll int64
-	err = s.db.QueryRowContext(ctx, `
+	sRows, err := s.reader().QueryContext(ctx, `
 		SELECT
-			COUNT(*),
-			COALESCE(SUM(s.message_count), 0),
-			COALESCE(SUM(s.tool_call_count), 0),
-			COALESCE(SUM(COALESCE(s.reported_cost_usd, s.estimated_cost_usd)), 0)
+			s.id,
+			s.harness,
+			s.message_count,
+			s.tool_call_count,
+			COALESCE(s.reported_cost_usd, s.estimated_cost_usd)
 		FROM sessions s
 		JOIN devices d ON d.id = s.device_id
-	`+whereS, argsS...).Scan(&sessCountAll, &agg.MessageCount, &agg.ToolCallCount, &agg.ReportedCostUSD)
+	`+whereS, argsS...)
 	if err != nil {
+		return nil, err
+	}
+	defer sRows.Close()
+
+	var sessCountAll int64
+	for sRows.Next() {
+		var (
+			sessID, harness   string
+			msgCnt, toolCnt   int64
+			reportedOrEstCost float64
+		)
+		if err := sRows.Scan(&sessID, &harness, &msgCnt, &toolCnt, &reportedOrEstCost); err != nil {
+			return nil, err
+		}
+		sessCountAll++
+		agg.MessageCount += msgCnt
+		agg.ToolCallCount += toolCnt
+		agg.ReportedCostUSD += reportedOrEstCost
+		addBreakdownRow(harnessMap, harness, harness, sessID, 0, 0, 0, 0, 0, 0, 0, 0)
+	}
+	if err := sRows.Err(); err != nil {
 		return nil, err
 	}
 	if sessCountAll > agg.SessionCount {
@@ -901,7 +1380,7 @@ func (s *SQLiteStore) GetOverview(ctx context.Context, f QueryFilter) (*protocol
 
 	var arch protocol.ArchiveSummary
 	var lastFileUpd sql.NullString
-	_ = s.db.QueryRowContext(ctx, `
+	_ = s.reader().QueryRowContext(ctx, `
 		SELECT
 			COUNT(*),
 			COALESCE(SUM(byte_size), 0),
@@ -913,7 +1392,7 @@ func (s *SQLiteStore) GetOverview(ctx context.Context, f QueryFilter) (*protocol
 
 	cutoff := formatTime(time.Now().UTC().Add(-24 * time.Hour))
 	var lastDevSeen sql.NullString
-	_ = s.db.QueryRowContext(ctx, `
+	_ = s.reader().QueryRowContext(ctx, `
 		SELECT
 			COUNT(*),
 			COALESCE(SUM(CASE WHEN last_seen_at >= ? AND revoked_at IS NULL THEN 1 ELSE 0 END), 0),
@@ -922,41 +1401,14 @@ func (s *SQLiteStore) GetOverview(ctx context.Context, f QueryFilter) (*protocol
 	`, cutoff).Scan(&arch.TotalDevices, &arch.ActiveDevices, &lastDevSeen)
 	arch.LastUpdatedAt = latestTime(parseNullTime(lastFileUpd), parseNullTime(lastDevSeen))
 
-	byHarness, err := s.GetBreakdown(ctx, f, "harness")
-	if err != nil {
-		return nil, err
-	}
-	byModel, err := s.GetBreakdown(ctx, f, "model")
-	if err != nil {
-		return nil, err
-	}
-	byDevice, err := s.GetBreakdown(ctx, f, "device")
-	if err != nil {
-		return nil, err
-	}
-	byProject, err := s.GetBreakdown(ctx, f, "project")
-	if err != nil {
-		return nil, err
-	}
-	byEffort, err := s.GetBreakdown(ctx, f, "effort")
-	if err != nil {
-		return nil, err
-	}
-	if len(byModel) > 12 {
-		byModel = byModel[:12]
-	}
-	if len(byProject) > 12 {
-		byProject = byProject[:12]
-	}
-
 	return &protocol.OverviewResponse{
 		Totals:    agg,
 		Archive:   arch,
-		ByHarness: byHarness,
-		ByModel:   byModel,
-		ByDevice:  byDevice,
-		ByProject: byProject,
-		ByEffort:  byEffort,
+		ByHarness: finalizeBreakdown(harnessMap, 0),
+		ByModel:   finalizeBreakdown(modelMap, 12),
+		ByDevice:  finalizeBreakdown(deviceMap, 0),
+		ByProject: finalizeBreakdown(projectMap, 12),
+		ByEffort:  finalizeBreakdown(effortMap, 0),
 	}, nil
 }
 
@@ -977,24 +1429,46 @@ func (s *SQLiteStore) GetBreakdown(ctx context.Context, f QueryFilter, by string
 		includeSessions = true
 	}
 
-	whereU, argsU := buildUsageWhere(f)
-	records := fmt.Sprintf(`
-		SELECT %s AS k, %s AS lbl, u.session_id, %s AS call_source,
-		       u.input_tokens, u.cached_input_tokens, u.cache_write_5m_tokens,
-		       u.cache_write_1h_tokens, u.output_tokens, u.reasoning_tokens, u.estimated_cost_usd
-		FROM usage_events u
-		JOIN sessions s ON s.id = u.session_id
-		JOIN devices d ON d.id = u.device_id
-		%s
-	`, keyExpr, labelExpr, usageCallSource, whereU)
-	args := argsU
+	var (
+		records string
+		args    []any
+		callAgg string
+	)
+	if isHourAlignedFilter(f) {
+		whereU, argsU := buildHourlyWhere(f)
+		records = fmt.Sprintf(`
+			SELECT %s AS k, %s AS lbl, u.session_id, u.api_call_count AS api_calls,
+			       u.input_tokens, u.cached_input_tokens, u.cache_write_5m_tokens,
+			       u.cache_write_1h_tokens, u.output_tokens, u.reasoning_tokens, u.estimated_cost_usd
+			FROM session_usage_hourly u
+			JOIN sessions s ON s.id = u.session_id
+			JOIN devices d ON d.id = u.device_id
+			%s
+		`, keyExpr, labelExpr, whereU)
+		args = argsU
+		callAgg = "COALESCE(SUM(api_calls), 0)"
+	} else {
+		whereU, argsU := buildUsageWhere(f)
+		records = fmt.Sprintf(`
+			SELECT %s AS k, %s AS lbl, u.session_id, CASE WHEN u.harness = '%s' THEN 0 ELSE 1 END AS api_calls,
+			       u.input_tokens, u.cached_input_tokens, u.cache_write_5m_tokens,
+			       u.cache_write_1h_tokens, u.output_tokens, u.reasoning_tokens, u.estimated_cost_usd
+			FROM usage_events u
+			JOIN sessions s ON s.id = u.session_id
+			JOIN devices d ON d.id = u.device_id
+			%s
+		`, keyExpr, labelExpr, protocol.SourceZed, whereU)
+		args = argsU
+		callAgg = "COALESCE(SUM(api_calls), 0)"
+	}
+
 	if includeSessions {
 		// Count conversations even when their logs have no token usage records.
 		// DISTINCT session IDs below avoid counting a session twice.
 		whereS, argsS := buildSessionWhere(f)
 		records += `
 			UNION ALL
-			SELECT s.harness, s.harness, s.id, NULL, 0, 0, 0, 0, 0, 0, 0
+			SELECT s.harness, s.harness, s.id, 0, 0, 0, 0, 0, 0, 0, 0
 			FROM sessions s
 			JOIN devices d ON d.id = s.device_id
 		` + whereS
@@ -1004,7 +1478,7 @@ func (s *SQLiteStore) GetBreakdown(ctx context.Context, f QueryFilter, by string
 		SELECT
 			k, lbl,
 			COUNT(DISTINCT session_id) AS session_count,
-			COUNT(call_source) AS api_call_count,
+			` + callAgg + ` AS api_call_count,
 			COALESCE(SUM(input_tokens), 0),
 			COALESCE(SUM(cached_input_tokens), 0),
 			COALESCE(SUM(cache_write_5m_tokens), 0),
@@ -1017,7 +1491,7 @@ func (s *SQLiteStore) GetBreakdown(ctx context.Context, f QueryFilter, by string
 		ORDER BY est_cost DESC, (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(cached_input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC
 	`
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.reader().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1055,13 +1529,36 @@ func (s *SQLiteStore) GetTimeseries(ctx context.Context, f QueryFilter, bucket, 
 	if tzOffsetMin < -12*60 || tzOffsetMin > 14*60 {
 		tzOffsetMin = 0
 	}
+
+	useRollup := isHourAlignedFilter(f) && (bucket == "hour" || tzOffsetMin%60 == 0)
+
+	var (
+		tsCol      = "u.timestamp"
+		tableName  = "usage_events"
+		callExpr   = usageCallCount
+		whereU     string
+		argsU      []any
+		bucketExpr string
+	)
+	if useRollup {
+		tsCol = "u.hour_utc"
+		tableName = "session_usage_hourly"
+		callExpr = "COALESCE(SUM(u.api_call_count), 0)"
+		whereU, argsU = buildHourlyWhere(f)
+	} else {
+		whereU, argsU = buildUsageWhere(f)
+	}
+
 	// The offset is an integer we formatted ourselves, so it is safe to inline.
-	local := fmt.Sprintf("u.timestamp, '%+d minutes'", tzOffsetMin)
-	var bucketExpr string
+	local := fmt.Sprintf("%s, '%+d minutes'", tsCol, tzOffsetMin)
 	switch bucket {
 	case "hour":
-		// Hour buckets are absolute instants; the client renders them in local time.
-		bucketExpr = "strftime('%Y-%m-%dT%H:00:00Z', u.timestamp)"
+		if useRollup {
+			bucketExpr = "u.hour_utc"
+		} else {
+			// Hour buckets are absolute instants; the client renders them in local time.
+			bucketExpr = "strftime('%Y-%m-%dT%H:00:00Z', u.timestamp)"
+		}
 	case "week":
 		// Key each week by the local date of its Monday ('weekday 0' moves to the
 		// next Sunday, or stays on a Sunday; minus 6 days lands on Monday).
@@ -1086,7 +1583,6 @@ func (s *SQLiteStore) GetTimeseries(ctx context.Context, f QueryFilter, bucket, 
 		groupExpr = "''"
 	}
 
-	whereU, argsU := buildUsageWhere(f)
 	q := fmt.Sprintf(`
 		SELECT
 			%s AS b,
@@ -1100,15 +1596,15 @@ func (s *SQLiteStore) GetTimeseries(ctx context.Context, f QueryFilter, bucket, 
 			COALESCE(SUM(u.output_tokens), 0),
 			COALESCE(SUM(u.reasoning_tokens), 0),
 			COALESCE(SUM(u.estimated_cost_usd), 0)
-		FROM usage_events u
+		FROM %s u
 		JOIN sessions s ON s.id = u.session_id
 		JOIN devices d ON d.id = u.device_id
 		%s
 		GROUP BY b, g
 		ORDER BY b ASC, g ASC
-	`, bucketExpr, groupExpr, usageCallCount, whereU)
+	`, bucketExpr, groupExpr, callExpr, tableName, whereU)
 
-	rows, err := s.db.QueryContext(ctx, q, argsU...)
+	rows, err := s.reader().QueryContext(ctx, q, argsU...)
 	if err != nil {
 		return nil, err
 	}
@@ -1143,7 +1639,7 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, params SessionListParams
 	whereS, argsS := buildSessionWhere(params.Filter)
 
 	var total int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions s JOIN devices d ON d.id = s.device_id`+whereS, argsS...).Scan(&total); err != nil {
+	if err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions s JOIN devices d ON d.id = s.device_id`+whereS, argsS...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
@@ -1166,7 +1662,7 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, params SessionListParams
 	}
 
 	qArgs := append(append([]any{}, argsS...), limit, offset)
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+	rows, err := s.reader().QueryContext(ctx, fmt.Sprintf(`
 		SELECT
 			s.id, s.native_id, s.device_id, d.name, s.harness, s.source_file_id,
 			s.project_path, s.project_name, s.git_branch, s.title, s.model_primary,
@@ -1231,7 +1727,7 @@ func scanSession(row rowScanner) (*protocol.SessionSummary, error) {
 }
 
 func (s *SQLiteStore) GetSessionDetail(ctx context.Context, sessionID string) (*protocol.SessionDetail, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.reader().QueryRowContext(ctx, `
 		SELECT
 			s.id, s.native_id, s.device_id, d.name, s.harness, s.source_file_id,
 			s.project_path, s.project_name, s.git_branch, s.title, s.model_primary,
@@ -1259,7 +1755,7 @@ func (s *SQLiteStore) GetSessionDetail(ctx context.Context, sessionID string) (*
 		Usage:     []protocol.UsageEventRecord{},
 	}
 
-	mRows, err := s.db.QueryContext(ctx, `
+	mRows, err := s.reader().QueryContext(ctx, `
 		SELECT id, session_id, ordinal, native_message_id, parent_message_id,
 		       role, model, content_text, thinking_text, content_json,
 		       stop_reason, timestamp, duration_ms, metadata_json
@@ -1283,7 +1779,7 @@ func (s *SQLiteStore) GetSessionDetail(ctx context.Context, sessionID string) (*
 		detail.Messages = append(detail.Messages, m)
 	}
 
-	tcRows, err := s.db.QueryContext(ctx, `
+	tcRows, err := s.reader().QueryContext(ctx, `
 		SELECT id, session_id, message_id, ordinal, call_id, tool_name,
 		       input_json, output_text, status, is_error, timestamp, duration_ms
 		FROM tool_calls WHERE session_id = ? ORDER BY ordinal ASC
@@ -1307,14 +1803,16 @@ func (s *SQLiteStore) GetSessionDetail(ctx context.Context, sessionID string) (*
 		detail.ToolCalls = append(detail.ToolCalls, tc)
 	}
 
-	uRows, err := s.db.QueryContext(ctx, `
+	uRows, err := s.reader().QueryContext(ctx, `
 		SELECT u.id, u.session_id, u.device_id, u.harness, u.model, u.request_id, u.timestamp,
 		       u.input_tokens, u.cached_input_tokens, u.cache_write_5m_tokens, u.cache_write_1h_tokens,
 		       u.output_tokens, u.reasoning_tokens, u.web_search_requests, u.web_fetch_requests,
 		       u.context_window, u.effort, u.service_tier, u.estimated_cost_usd,
-		       COALESCE(t.wait_ms, 0), COALESCE(t.ttft_ms, 0), COALESCE(t.think_ms, 0), u.raw_usage_json
+		       COALESCE(t.wait_ms, 0), COALESCE(t.ttft_ms, 0), COALESCE(t.think_ms, 0),
+		       COALESCE(NULLIF(r.raw_usage_json, ''), u.raw_usage_json)
 		FROM usage_events u
 		LEFT JOIN usage_event_timing t ON t.usage_event_id = u.id
+		LEFT JOIN usage_event_raw r ON r.usage_event_id = u.id
 		WHERE u.session_id = ? ORDER BY u.timestamp ASC
 	`, sessionID)
 	if err != nil {
@@ -1336,7 +1834,7 @@ func (s *SQLiteStore) GetSessionDetail(ctx context.Context, sessionID string) (*
 		detail.Usage = append(detail.Usage, u)
 	}
 
-	rlRows, err := s.db.QueryContext(ctx, `
+	rlRows, err := s.reader().QueryContext(ctx, `
 		SELECT id, device_id, harness, session_id, timestamp, limit_id, plan_type,
 		       primary_used_pct, secondary_used_pct, raw_json
 		FROM rate_limit_snapshots WHERE session_id = ? ORDER BY timestamp ASC
@@ -1428,7 +1926,7 @@ func (s *SQLiteStore) SearchMessages(ctx context.Context, f QueryFilter, limit, 
 		ORDER BY rank
 		LIMIT ? OFFSET ?
 	`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.reader().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1468,7 +1966,7 @@ func (s *SQLiteStore) GetFilterOptions(ctx context.Context) (*protocol.FilterOpt
 		Projects:  []string{},
 	}
 
-	if rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT harness FROM sessions WHERE harness != '' ORDER BY harness`); err == nil {
+	if rows, err := s.reader().QueryContext(ctx, `SELECT DISTINCT harness FROM sessions WHERE harness != '' ORDER BY harness`); err == nil {
 		for rows.Next() {
 			var v string
 			if rows.Scan(&v) == nil {
@@ -1477,7 +1975,7 @@ func (s *SQLiteStore) GetFilterOptions(ctx context.Context) (*protocol.FilterOpt
 		}
 		rows.Close()
 	}
-	if rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT model FROM usage_events WHERE model != '' ORDER BY model`); err == nil {
+	if rows, err := s.reader().QueryContext(ctx, `SELECT DISTINCT model FROM session_usage_hourly WHERE model != '' ORDER BY model`); err == nil {
 		for rows.Next() {
 			var v string
 			if rows.Scan(&v) == nil {
@@ -1486,7 +1984,7 @@ func (s *SQLiteStore) GetFilterOptions(ctx context.Context) (*protocol.FilterOpt
 		}
 		rows.Close()
 	}
-	if rows, err := s.db.QueryContext(ctx, `SELECT id, name FROM devices WHERE revoked_at IS NULL ORDER BY name`); err == nil {
+	if rows, err := s.reader().QueryContext(ctx, `SELECT id, name FROM devices WHERE revoked_at IS NULL ORDER BY name`); err == nil {
 		for rows.Next() {
 			var d protocol.FilterDeviceOpt
 			if rows.Scan(&d.ID, &d.Name) == nil {
@@ -1495,7 +1993,7 @@ func (s *SQLiteStore) GetFilterOptions(ctx context.Context) (*protocol.FilterOpt
 		}
 		rows.Close()
 	}
-	if rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT project_name FROM sessions WHERE project_name != '' ORDER BY project_name`); err == nil {
+	if rows, err := s.reader().QueryContext(ctx, `SELECT DISTINCT project_name FROM sessions WHERE project_name != '' ORDER BY project_name`); err == nil {
 		for rows.Next() {
 			var v string
 			if rows.Scan(&v) == nil {
@@ -1505,8 +2003,8 @@ func (s *SQLiteStore) GetFilterOptions(ctx context.Context) (*protocol.FilterOpt
 		rows.Close()
 	}
 	var lastFileUpd, lastDevSeen sql.NullString
-	_ = s.db.QueryRowContext(ctx, `SELECT MAX(updated_at) FROM raw_files`).Scan(&lastFileUpd)
-	_ = s.db.QueryRowContext(ctx, `SELECT MAX(last_seen_at) FROM devices`).Scan(&lastDevSeen)
+	_ = s.reader().QueryRowContext(ctx, `SELECT MAX(updated_at) FROM raw_files`).Scan(&lastFileUpd)
+	_ = s.reader().QueryRowContext(ctx, `SELECT MAX(last_seen_at) FROM devices`).Scan(&lastDevSeen)
 	opts.LastUpdatedAt = latestTime(parseNullTime(lastFileUpd), parseNullTime(lastDevSeen))
 	return opts, nil
 }
@@ -1527,7 +2025,7 @@ func latestTime(a, b *time.Time) *time.Time {
 // --- Pricing Overrides & Cost Recalculation ---
 
 func (s *SQLiteStore) ListPricingOverrides(ctx context.Context) ([]protocol.PricingOverrideRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT model, input_per_m, cached_input_per_m, cache_write_5m_per_m, cache_write_1h_per_m, output_per_m, notes, updated_at
 		FROM pricing_overrides
 		ORDER BY model ASC
@@ -1596,14 +2094,14 @@ func (s *SQLiteStore) DeletePricingOverride(ctx context.Context, model string) e
 }
 
 func (s *SQLiteStore) ListObservedModels(ctx context.Context) ([]protocol.ObservedModelUsage, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT
 			model,
 			GROUP_CONCAT(DISTINCT harness) AS harnesses,
-			`+usageCallCount+` AS api_calls,
+			COALESCE(SUM(api_call_count), 0) AS api_calls,
 			COALESCE(SUM(input_tokens + cached_input_tokens + cache_write_5m_tokens + cache_write_1h_tokens + output_tokens), 0) AS total_tokens,
 			COALESCE(SUM(estimated_cost_usd), 0) AS cost
-		FROM usage_events u
+		FROM session_usage_hourly
 		WHERE model != ''
 		GROUP BY model
 		ORDER BY cost DESC, total_tokens DESC, model ASC
@@ -1646,13 +2144,15 @@ func (s *SQLiteStore) RecalculateCosts(
 	}()
 
 	type pendingUpdate struct {
-		id      string
-		newCost float64
+		id        string
+		sessionID string
+		newCost   float64
 	}
 	var updates []pendingUpdate
+	affectedSessions := make(map[string]struct{})
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, harness, model, service_tier, input_tokens, cached_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens, output_tokens, estimated_cost_usd
+		SELECT id, session_id, harness, model, service_tier, input_tokens, cached_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens, output_tokens, estimated_cost_usd
 		FROM usage_events
 	`)
 	if err != nil {
@@ -1660,17 +2160,18 @@ func (s *SQLiteStore) RecalculateCosts(
 	}
 	for rows.Next() {
 		var (
-			id, harness, model, tier   string
-			inT, crT, cw5T, cw1T, outT int64
-			curCost                    float64
+			id, sessID, harness, model, tier string
+			inT, crT, cw5T, cw1T, outT       int64
+			curCost                          float64
 		)
-		if err := rows.Scan(&id, &harness, &model, &tier, &inT, &crT, &cw5T, &cw1T, &outT, &curCost); err != nil {
+		if err := rows.Scan(&id, &sessID, &harness, &model, &tier, &inT, &crT, &cw5T, &cw1T, &outT, &curCost); err != nil {
 			rows.Close()
 			return 0, 0, err
 		}
 		newCost, shouldUpdate := estimateFn(harness, model, tier, inT, crT, cw5T, cw1T, outT, curCost)
 		if shouldUpdate && newCost != curCost {
-			updates = append(updates, pendingUpdate{id: id, newCost: newCost})
+			updates = append(updates, pendingUpdate{id: id, sessionID: sessID, newCost: newCost})
+			affectedSessions[sessID] = struct{}{}
 		}
 	}
 	if err := rows.Close(); err != nil {
@@ -1706,6 +2207,54 @@ func (s *SQLiteStore) RecalculateCosts(
 	}
 	updatedSessions, _ := res.RowsAffected()
 
+	// Refresh session_usage_hourly costs for any sessions whose events changed.
+	if len(affectedSessions) > 0 {
+		sessIDs := make([]string, 0, len(affectedSessions))
+		for id := range affectedSessions {
+			sessIDs = append(sessIDs, id)
+		}
+		sessJSON, err := json.Marshal(sessIDs)
+		if err != nil {
+			return 0, 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM session_usage_hourly
+			WHERE session_id IN (SELECT value FROM json_each(?))
+		`, string(sessJSON)); err != nil {
+			return 0, 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR REPLACE INTO session_usage_hourly (
+				session_id, hour_utc, device_id, harness, model, effort,
+				event_count, api_call_count,
+				input_tokens, cached_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
+				output_tokens, reasoning_tokens, estimated_cost_usd
+			)
+			SELECT
+				u.session_id,
+				strftime('%Y-%m-%dT%H:00:00Z', u.timestamp) AS hour_utc,
+				MIN(u.device_id),
+				MIN(u.harness),
+				u.model,
+				u.effort,
+				COUNT(*),
+				COUNT(NULLIF(u.harness, 'zed')),
+				COALESCE(SUM(u.input_tokens), 0),
+				COALESCE(SUM(u.cached_input_tokens), 0),
+				COALESCE(SUM(u.cache_write_5m_tokens), 0),
+				COALESCE(SUM(u.cache_write_1h_tokens), 0),
+				COALESCE(SUM(u.output_tokens), 0),
+				COALESCE(SUM(u.reasoning_tokens), 0),
+				COALESCE(SUM(u.estimated_cost_usd), 0)
+			FROM usage_events u
+			WHERE u.session_id IN (SELECT value FROM json_each(?))
+			  AND u.timestamp != '' AND strftime('%Y-%m-%dT%H:00:00Z', u.timestamp) IS NOT NULL
+			GROUP BY u.session_id, hour_utc, u.model, u.effort
+		`, string(sessJSON)); err != nil {
+			return 0, 0, err
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err
 	}
@@ -1716,7 +2265,7 @@ func (s *SQLiteStore) RecalculateCosts(
 
 func (s *SQLiteStore) ListUsageEventsForAnalytics(ctx context.Context, f QueryFilter) ([]AnalyticsUsageRow, error) {
 	whereU, argsU := buildUsageWhere(f)
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT
 			u.id, u.session_id, u.device_id, u.harness, u.model, u.effort, u.service_tier,
 			s.is_sidechain, u.timestamp,
@@ -1756,18 +2305,62 @@ func (s *SQLiteStore) ListUsageEventsForAnalytics(ctx context.Context, f QueryFi
 	return out, rows.Err()
 }
 
+func (s *SQLiteStore) GetLatestUsageTimestamp(ctx context.Context, f QueryFilter) (*time.Time, error) {
+	var ts sql.NullString
+	if f.From == nil && f.Device == "" && f.Harness == "" && f.Model == "" && f.Project == "" {
+		if f.To == nil {
+			if err := s.reader().QueryRowContext(ctx, `SELECT MAX(timestamp) FROM usage_events`).Scan(&ts); err != nil {
+				return nil, err
+			}
+			return parseNullTime(ts), nil
+		}
+		if err := s.reader().QueryRowContext(ctx, `SELECT MAX(timestamp) FROM usage_events WHERE timestamp <= ?`, formatTime(*f.To)).Scan(&ts); err != nil {
+			return nil, err
+		}
+		return parseNullTime(ts), nil
+	}
+	whereU, argsU := buildUsageWhere(f)
+	err := s.reader().QueryRowContext(ctx, `
+		SELECT u.timestamp
+		FROM usage_events u
+		JOIN sessions s ON s.id = u.session_id
+		JOIN devices d ON d.id = u.device_id
+	`+whereU+` ORDER BY u.timestamp DESC LIMIT 1`, argsU...).Scan(&ts)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return parseNullTime(ts), nil
+}
+
+func (s *SQLiteStore) GetEarliestLimitReadingTimestamp(ctx context.Context, to *time.Time) (*time.Time, error) {
+	var ts sql.NullString
+	var err error
+	if to != nil {
+		err = s.reader().QueryRowContext(ctx, `SELECT MIN(timestamp) FROM limit_readings WHERE timestamp <= ?`, formatTime(*to)).Scan(&ts)
+	} else {
+		err = s.reader().QueryRowContext(ctx, `SELECT MIN(timestamp) FROM limit_readings`).Scan(&ts)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return parseNullTime(ts), nil
+}
+
 func (s *SQLiteStore) GetAllTimeTotals(ctx context.Context) (AnalyticsAllTime, error) {
 	var out AnalyticsAllTime
 	var firstStr, lastStr sql.NullString
-	err := s.db.QueryRowContext(ctx, `
+	err := s.reader().QueryRowContext(ctx, `
 		SELECT
 			(SELECT MIN(timestamp) FROM usage_events),
 			(SELECT MAX(timestamp) FROM usage_events),
-			COUNT(*),
-			(SELECT COUNT(DISTINCT session_id) FROM usage_events),
+			COALESCE(SUM(event_count), 0),
+			COUNT(DISTINCT session_id),
 			COALESCE(SUM(input_tokens + cached_input_tokens + cache_write_5m_tokens + cache_write_1h_tokens + output_tokens), 0),
 			COALESCE(SUM(estimated_cost_usd), 0)
-		FROM usage_events
+		FROM session_usage_hourly
 	`).Scan(&firstStr, &lastStr, &out.Events, &out.Sessions, &out.Tokens, &out.Cost)
 	if err != nil {
 		return out, err
@@ -1812,39 +2405,76 @@ func (s *SQLiteStore) ListTopTools(ctx context.Context, f QueryFilter, limit int
 		sessWhere = " WHERE " + strings.Join(sessConds, " AND ")
 	}
 
-	var tcConds []string
-	if f.From != nil {
-		tcConds = append(tcConds, "COALESCE(tc.timestamp, s.started_at) >= ?")
-		args = append(args, formatTime(*f.From))
-	}
-	if f.To != nil {
-		tcConds = append(tcConds, "COALESCE(tc.timestamp, s.started_at) <= ?")
-		args = append(args, formatTime(*f.To))
-	}
-	tcWhere := ""
-	if len(tcConds) > 0 {
-		tcWhere = " WHERE " + strings.Join(tcConds, " AND ")
-	}
-	args = append(args, limit)
-
-	rows, err := s.db.QueryContext(ctx, `
-		WITH active_sessions AS MATERIALIZED (
-			SELECT s.id, s.started_at
+	var rows *sql.Rows
+	var err error
+	if f.From == nil && f.To == nil {
+		// Unbounded range: every matching session uses pre-aggregated session_tool_counts.
+		args = append(args, limit)
+		rows, err = s.reader().QueryContext(ctx, `
+			SELECT
+				stc.tool_name AS tool,
+				COALESCE(SUM(stc.call_count), 0) AS calls,
+				COALESCE(SUM(stc.error_count), 0) AS errs
 			FROM sessions s
 			JOIN devices d ON d.id = s.device_id
+			JOIN session_tool_counts stc ON stc.session_id = s.id
 			`+sessWhere+`
-		)
-		SELECT
-			COALESCE(NULLIF(tc.tool_name, ''), 'unknown') AS tool,
-			COUNT(*) AS calls,
-			COALESCE(SUM(tc.is_error), 0) AS errs
-		FROM active_sessions s
-		CROSS JOIN tool_calls tc ON tc.session_id = s.id
-	`+tcWhere+`
-		GROUP BY tool
-		ORDER BY calls DESC, tool ASC
-		LIMIT ?
-	`, args...)
+			GROUP BY stc.tool_name
+			ORDER BY calls DESC, tool ASC
+			LIMIT ?
+		`, args...)
+	} else {
+		// Sessions strictly inside [From, To] read pre-aggregated session_tool_counts;
+		// only sessions straddling a boundary scan tool_calls via idx_tool_calls_analytics.
+		var interiorConds []string
+		var interiorArgs []any
+		var tcConds []string
+		var tcArgs []any
+		if f.From != nil {
+			fromStr := formatTime(*f.From)
+			interiorConds = append(interiorConds, "s.started_at >= ?")
+			interiorArgs = append(interiorArgs, fromStr)
+			tcConds = append(tcConds, "COALESCE(tc.timestamp, s.started_at) >= ?")
+			tcArgs = append(tcArgs, fromStr)
+		}
+		if f.To != nil {
+			toStr := formatTime(*f.To)
+			interiorConds = append(interiorConds, "(s.ended_at IS NOT NULL AND s.ended_at != '' AND s.ended_at <= ?)")
+			interiorArgs = append(interiorArgs, toStr)
+			tcConds = append(tcConds, "COALESCE(tc.timestamp, s.started_at) <= ?")
+			tcArgs = append(tcArgs, toStr)
+		}
+		interiorExpr := strings.Join(interiorConds, " AND ")
+		qArgs := append(args, interiorArgs...)
+		qArgs = append(qArgs, interiorArgs...)
+		qArgs = append(qArgs, tcArgs...)
+		qArgs = append(qArgs, limit)
+
+		rows, err = s.reader().QueryContext(ctx, `
+			WITH active_sessions AS MATERIALIZED (
+				SELECT s.id, s.started_at, s.ended_at
+				FROM sessions s
+				JOIN devices d ON d.id = s.device_id
+				`+sessWhere+`
+			)
+			SELECT tool, COALESCE(SUM(calls), 0) AS calls, COALESCE(SUM(errs), 0) AS errs
+			FROM (
+				SELECT stc.tool_name AS tool, stc.call_count AS calls, stc.error_count AS errs
+				FROM active_sessions s
+				JOIN session_tool_counts stc ON stc.session_id = s.id
+				WHERE `+interiorExpr+`
+				UNION ALL
+				SELECT COALESCE(NULLIF(tc.tool_name, ''), 'unknown') AS tool, 1 AS calls, tc.is_error AS errs
+				FROM active_sessions s
+				CROSS JOIN tool_calls tc ON tc.session_id = s.id
+				WHERE NOT (`+interiorExpr+`)
+				  AND `+strings.Join(tcConds, " AND ")+`
+			)
+			GROUP BY tool
+			ORDER BY calls DESC, tool ASC
+			LIMIT ?
+		`, qArgs...)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1857,6 +2487,65 @@ func (s *SQLiteStore) ListTopTools(ctx context.Context, f QueryFilter, limit int
 			return nil, err
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ListSessionTurns(ctx context.Context, f QueryFilter) ([]AnalyticsTurnRecord, error) {
+	var conds []string
+	var args []any
+	if f.From != nil {
+		conds = append(conds, "t.started_at >= ?")
+		args = append(args, formatTime(*f.From))
+	}
+	if f.To != nil {
+		conds = append(conds, "t.started_at <= ?")
+		args = append(args, formatTime(*f.To))
+	}
+	if f.Device != "" {
+		conds = append(conds, "(s.device_id = ? OR d.name = ?)")
+		args = append(args, f.Device, f.Device)
+	}
+	if f.Harness != "" {
+		conds = append(conds, "s.harness = ?")
+		args = append(args, f.Harness)
+	}
+	if f.Project != "" {
+		conds = append(conds, "s.project_name = ?")
+		args = append(args, f.Project)
+	}
+	if f.Model != "" {
+		conds = append(conds, "t.model = ?")
+		args = append(args, f.Model)
+	}
+	whereSQL := ""
+	if len(conds) > 0 {
+		whereSQL = " WHERE " + strings.Join(conds, " AND ")
+	}
+	rows, err := s.reader().QueryContext(ctx, `
+		SELECT t.session_id, t.started_at, t.duration_ms, t.model
+		FROM session_turns t
+		JOIN sessions s ON s.id = t.session_id
+		JOIN devices d ON d.id = s.device_id
+		`+whereSQL+`
+		ORDER BY t.started_at ASC
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AnalyticsTurnRecord
+	for rows.Next() {
+		var r AnalyticsTurnRecord
+		var ts string
+		if err := rows.Scan(&r.SessionID, &ts, &r.DurationMs, &r.Model); err != nil {
+			return nil, err
+		}
+		r.StartedAt = parseTimeStr(ts)
+		if !r.StartedAt.IsZero() {
+			out = append(out, r)
+		}
 	}
 	return out, rows.Err()
 }
@@ -1904,7 +2593,7 @@ func (s *SQLiteStore) ListTurnInputs(ctx context.Context, f QueryFilter) ([]Anal
 		msgConds = append(msgConds, "COALESCE(NULLIF(m.model, ''), s.model_primary) = ?")
 		args = append(args, f.Model)
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		WITH active_sessions AS MATERIALIZED (
 			SELECT s.id, s.model_primary
 			FROM sessions s
@@ -1953,7 +2642,8 @@ func (s *SQLiteStore) ListLimitReadings(ctx context.Context, from, to *time.Time
 		whereSQL = " WHERE " + strings.Join(conds, " AND ")
 	}
 
-	rows, err := s.db.QueryContext(ctx, `
+	// Legacy pre-v3 rate_limit_snapshots are backfilled into limit_readings by migration v5.
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, device_id, source_file_id, session_id, timestamp, provider,
 		       limit_id, window_name, used_percent, resets_at, plan_type, source
 		FROM limit_readings`+whereSQL+` ORDER BY timestamp ASC
@@ -1964,7 +2654,6 @@ func (s *SQLiteStore) ListLimitReadings(ctx context.Context, from, to *time.Time
 	defer rows.Close()
 
 	var out []protocol.LimitReadingRecord
-	seenCodexSessions := make(map[string]bool)
 	for rows.Next() {
 		var r protocol.LimitReadingRecord
 		var ts string
@@ -1979,122 +2668,9 @@ func (s *SQLiteStore) ListLimitReadings(ctx context.Context, from, to *time.Time
 		r.ResetsAt = parseNullTime(resets)
 		if !r.Timestamp.IsZero() {
 			out = append(out, r)
-			if r.Provider == "codex" && r.SessionID != "" {
-				seenCodexSessions[r.SessionID] = true
-			}
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	// Also project legacy rate_limit_snapshots (e.g., Codex sessions indexed before migration v3)
-	// so Subscription Value works immediately without requiring a full archive reparse.
-	legacyRows, err := s.db.QueryContext(ctx, `
-		SELECT id, device_id, harness, session_id, timestamp, limit_id, plan_type,
-		       primary_used_pct, secondary_used_pct,
-		       CAST(COALESCE(CASE WHEN json_valid(raw_json) THEN COALESCE(json_extract(raw_json, '$.primary.window_minutes'), json_extract(raw_json, '$.primary.window_duration_mins')) END, 300) AS INTEGER),
-		       CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.primary.resets_at') END,
-		       CAST(COALESCE(CASE WHEN json_valid(raw_json) THEN COALESCE(json_extract(raw_json, '$.secondary.window_minutes'), json_extract(raw_json, '$.secondary.window_duration_mins')) END, 10080) AS INTEGER),
-		       CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.secondary.resets_at') END
-		FROM rate_limit_snapshots`+whereSQL+` ORDER BY timestamp ASC
-	`, args...)
-	if err != nil {
-		return out, nil
-	}
-	defer legacyRows.Close()
-
-	for legacyRows.Next() {
-		var (
-			id, devID, harness, sessID, tsStr, limitID, planType string
-			p1, p2                                               sql.NullFloat64
-			p1Mins, p2Mins                                       int
-			p1Reset, p2Reset                                     any
-		)
-		if err := legacyRows.Scan(&id, &devID, &harness, &sessID, &tsStr, &limitID, &planType, &p1, &p2, &p1Mins, &p1Reset, &p2Mins, &p2Reset); err != nil {
-			continue
-		}
-		if seenCodexSessions[sessID] {
-			continue
-		}
-		ts := parseTimeStr(tsStr)
-		if ts.IsZero() {
-			continue
-		}
-		lid := strings.ToLower(strings.TrimSpace(limitID))
-		if lid == "" {
-			lid = "codex"
-		}
-
-		if p1.Valid {
-			mins := p1Mins
-			if mins <= 0 {
-				mins = 300
-			}
-			out = append(out, protocol.LimitReadingRecord{
-				ID:          id + ":p",
-				DeviceID:    devID,
-				SessionID:   sessID,
-				Timestamp:   ts,
-				Provider:    "codex",
-				LimitID:     lid,
-				WindowName:  fmt.Sprintf("%s:%dm", lid, mins),
-				UsedPercent: p1.Float64,
-				ResetsAt:    parseAnyEpochOrISO(p1Reset),
-				PlanType:    strings.ToLower(strings.TrimSpace(planType)),
-				Source:      "codex-rollout",
-			})
-		}
-		if p2.Valid {
-			mins := p2Mins
-			if mins <= 0 {
-				mins = 10080
-			}
-			out = append(out, protocol.LimitReadingRecord{
-				ID:          id + ":s",
-				DeviceID:    devID,
-				SessionID:   sessID,
-				Timestamp:   ts,
-				Provider:    "codex",
-				LimitID:     lid,
-				WindowName:  fmt.Sprintf("%s:%dm", lid, mins),
-				UsedPercent: p2.Float64,
-				ResetsAt:    parseAnyEpochOrISO(p2Reset),
-				PlanType:    strings.ToLower(strings.TrimSpace(planType)),
-				Source:      "codex-rollout",
-			})
-		}
-	}
-	return out, nil
-}
-
-func parseAnyEpochOrISO(v any) *time.Time {
-	switch x := v.(type) {
-	case int64:
-		if x <= 0 {
-			return nil
-		}
-		return parseAnyEpochOrISO(float64(x))
-	case float64:
-		if x <= 0 {
-			return nil
-		}
-		if x > 1e14 {
-			x /= 1e6
-		} else if x > 1e11 {
-			x /= 1e3
-		}
-		t := time.Unix(int64(x), 0).UTC()
-		return &t
-	case string:
-		t := parseTimeStr(x)
-		if !t.IsZero() {
-			return &t
-		}
-	case []byte:
-		return parseAnyEpochOrISO(string(x))
-	}
-	return nil
+	return out, rows.Err()
 }
 
 func (s *SQLiteStore) ListLimitEvents(ctx context.Context, from, to *time.Time) ([]protocol.LimitEventRecord, error) {
@@ -2112,7 +2688,7 @@ func (s *SQLiteStore) ListLimitEvents(ctx context.Context, from, to *time.Time) 
 	if len(conds) > 0 {
 		whereSQL = " WHERE " + strings.Join(conds, " AND ")
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT id, device_id, source_file_id, session_id, timestamp, provider,
 		       window_name, kind, resets_at, model, plan_type, harness, attempts, source
 		FROM limit_events`+whereSQL+` ORDER BY timestamp ASC
