@@ -507,6 +507,9 @@ svg text { font-feature-settings: normal; }
 .joy-hover-time { fill: var(--text); font: 600 11px var(--mono); font-feature-settings: normal; }
 
 /* Activity Heatmap (Year in activity) */
+.heatmap-card { padding: 14px 16px 16px; }
+.heatmap-stage { width: 100%; max-width: 980px; margin-inline: auto; min-width: 0; }
+.heatmap-head { padding: 0 0 12px; }
 .heatmap-body { position: relative; }
 .heatmap-placeholder { height: 180px; display: grid; place-items: center; }
 .heatmap-summary { display: flex; align-items: baseline; gap: 6px 14px; flex-wrap: wrap; margin: -2px 0 10px; font-size: 12.5px; color: var(--text-2); }

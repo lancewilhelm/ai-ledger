@@ -3,7 +3,7 @@ import type { Filters, TimeseriesPoint, TimeseriesResponse } from '../types'
 import { api, tzOffsetMinutes } from '../api'
 import { useAsync, usePersistentState } from '../hooks'
 import { fmtCompact, fmtInt, fmtUSD } from '../format'
-import { Card, Empty, ErrorBox, Segmented, Spinner } from './ui'
+import { Empty, ErrorBox, Segmented, Spinner } from './ui'
 
 export type HeatmapMetric = 'tokens' | 'cost' | 'calls' | 'sessions'
 
@@ -142,9 +142,9 @@ export default function ActivityHeatmap({ filters, refreshKey }: { filters: Filt
   const [metric, setMetric] = usePersistentState<HeatmapMetric>('ail-heatmap-metric', 'tokens', HEATMAP_METRICS)
   const [hover, setHover] = useState<HoverTarget | null>(null)
   const [pinnedDay, setPinnedDay] = useState<number | null>(null)
-  const scrollRef = useRef<HTMLDivElement>(null)
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null)
   const cardBodyRef = useRef<HTMLDivElement>(null)
-  const [containerW, setContainerW] = useState(960)
+  const [containerW, setContainerW] = useState(980)
 
   // Determine the trailing 52-week grid window anchored to today (or to custom.to if older than 1 year).
   const todayUTC = useMemo(() => {
@@ -179,26 +179,24 @@ export default function ActivityHeatmap({ filters, refreshKey }: { filters: Filt
   )
 
   useLayoutEffect(() => {
-    const el = scrollRef.current
-    if (!el) return
+    if (!scrollEl) return
     const update = () => {
-      const w = Math.floor(el.clientWidth)
+      const w = Math.floor(scrollEl.clientWidth)
       if (w > 0) setContainerW(w)
     }
     update()
     const obs = new ResizeObserver(update)
-    obs.observe(el)
+    obs.observe(scrollEl)
     return () => obs.disconnect()
-  }, [])
+  }, [scrollEl])
 
   // On narrow viewports where the grid scrolls horizontally, start scrolled to the most recent weeks.
   useEffect(() => {
-    const el = scrollRef.current
-    if (!el) return
-    if (el.scrollWidth > el.clientWidth + 2) {
-      el.scrollLeft = el.scrollWidth
+    if (!scrollEl) return
+    if (scrollEl.scrollWidth > scrollEl.clientWidth + 2) {
+      scrollEl.scrollLeft = scrollEl.scrollWidth
     }
-  }, [containerW, res.data])
+  }, [scrollEl, containerW, res.data])
 
   const points: TimeseriesPoint[] = useMemo(() => res.data?.points ?? [], [res.data])
 
@@ -340,11 +338,11 @@ export default function ActivityHeatmap({ filters, refreshKey }: { filters: Filt
     setHover(null)
   }, [dimKey])
 
-  // Geometry: scale smoothly from mobile min-width (680px scrollable) to ultrawide desktop.
-  const svgW = Math.max(680, containerW)
+  // Geometry: scale smoothly from mobile min-width (680px scrollable) up to the centered 980px stage.
+  const svgW = Math.max(680, Math.min(containerW, 980))
   const L = 30
-  const R = svgW >= 1000 ? 104 : 84
-  const TB = svgW >= 1000 ? 36 : 30
+  const R = svgW >= 900 ? 96 : 84
+  const TB = 34
   const TM = 15
   const pitch = ncol > 0 ? (svgW - L - R) / ncol : 12
   const gap = Math.max(2.2, Math.min(3.5, pitch * 0.2))
@@ -393,62 +391,63 @@ export default function ActivityHeatmap({ filters, refreshKey }: { filters: Filt
         : `last ${filters.range}`
 
   return (
-    <Card
-      title="Year in activity"
-      className="heatmap-card"
-      actions={
-        <Segmented
-          size="sm"
-          value={metric}
-          onChange={setMetric}
-          options={[
-            { value: 'tokens', label: 'Tokens' },
-            { value: 'cost', label: 'Cost' },
-            { value: 'calls', label: 'Calls' },
-            { value: 'sessions', label: 'Sessions' },
-          ]}
-        />
-      }
-    >
-      {res.error && !res.data ? (
-        <ErrorBox error={res.error} onRetry={res.reload} />
-      ) : !res.data ? (
-        <div className="heatmap-placeholder">
-          <Spinner label="Loading yearly activity…" />
-        </div>
-      ) : !hasAnyActivity ? (
-        <Empty title="No activity in the trailing year" icon="activity" />
-      ) : (
-        <div
-          ref={cardBodyRef}
-          className={`heatmap-body ${res.loading ? 'is-loading' : ''}`}
-          onMouseLeave={() => setHover(null)}
-        >
-          <div className="heatmap-summary">
-            <span className="heatmap-summary-big">
-              {spec.fmt(rangeTotal)}
-              {spec.unit && <span className="heatmap-summary-unit"> {spec.unit}</span>}
-            </span>
-            <span>
-              <b>{fmtInt(activeInRange)}</b>/{fmtInt(rangeDays.length)} active days
-            </span>
-            {metric === 'cost' ? (
-              <span>
-                <b>{fmtCompact(rangeTokens)}</b> tokens
-              </span>
-            ) : (
-              <span>
-                <b>{fmtUSD(rangeCost, rangeCost >= 1000 ? 0 : 2)}</b> est. cost
-              </span>
-            )}
-            {activeInRange > 0 && (
-              <span>
-                busiest weekday <b>{DOW_SHORT[dowPeak]}</b>
-              </span>
-            )}
+    <section className="card heatmap-card">
+      <div className="heatmap-stage">
+        <header className="card-head heatmap-head">
+          <h3>Year in activity</h3>
+          <div className="card-actions">
+            <Segmented
+              size="sm"
+              value={metric}
+              onChange={setMetric}
+              options={[
+                { value: 'tokens', label: 'Tokens' },
+                { value: 'cost', label: 'Cost' },
+                { value: 'calls', label: 'Calls' },
+                { value: 'sessions', label: 'Sessions' },
+              ]}
+            />
           </div>
+        </header>
+        {res.error && !res.data ? (
+          <ErrorBox error={res.error} onRetry={res.reload} />
+        ) : !res.data ? (
+          <div className="heatmap-placeholder">
+            <Spinner label="Loading yearly activity…" />
+          </div>
+        ) : !hasAnyActivity ? (
+          <Empty title="No activity in the trailing year" icon="activity" />
+        ) : (
+          <div
+            ref={cardBodyRef}
+            className={`heatmap-body ${res.loading ? 'is-loading' : ''}`}
+            onMouseLeave={() => setHover(null)}
+          >
+            <div className="heatmap-summary">
+              <span className="heatmap-summary-big">
+                {spec.fmt(rangeTotal)}
+                {spec.unit && <span className="heatmap-summary-unit"> {spec.unit}</span>}
+              </span>
+              <span>
+                <b>{fmtInt(activeInRange)}</b>/{fmtInt(rangeDays.length)} active days
+              </span>
+              {metric === 'cost' ? (
+                <span>
+                  <b>{fmtCompact(rangeTokens)}</b> tokens
+                </span>
+              ) : (
+                <span>
+                  <b>{fmtUSD(rangeCost, rangeCost >= 1000 ? 0 : 2)}</b> est. cost
+                </span>
+              )}
+              {activeInRange > 0 && (
+                <span>
+                  busiest weekday <b>{DOW_SHORT[dowPeak]}</b>
+                </span>
+              )}
+            </div>
 
-          <div ref={scrollRef} className="heatmap-scroll">
+            <div ref={setScrollEl} className="heatmap-scroll">
             <svg
               width={svgW}
               height={r1(svgH)}
@@ -672,6 +671,7 @@ export default function ActivityHeatmap({ filters, refreshKey }: { filters: Filt
           )}
         </div>
       )}
-    </Card>
+      </div>
+    </section>
   )
 }
