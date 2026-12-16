@@ -6,6 +6,7 @@ import { fmtBytes, fmtCompact, fmtDate, fmtInt, fmtPct, fmtRelative, fmtUSD } fr
 import type { BreakdownRow, OverviewResponse, TimeseriesResponse, WrappedResponse } from '../types'
 import { Card, Empty, ErrorBox, Icon, Segmented, Spinner, Tabs, assignSeriesColors, colorFor, type ColorMode } from '../components/ui'
 import TimeseriesChart, { type Bucket, type ChartType, type GroupBy, type Metric } from '../components/TimeseriesChart'
+import ActivityHeatmap from '../components/ActivityHeatmap'
 import OverviewAnalytics, { ActivityHighlights } from '../components/OverviewAnalytics'
 import Onboarding from '../components/Onboarding'
 
@@ -258,6 +259,8 @@ export default function OverviewPage() {
       </div>
 
       {wr.data && <ActivityHighlights data={wr.data} />}
+
+      <ActivityHeatmap filters={filters} refreshKey={refreshKey} />
 
       <Card
         title="Usage over time"

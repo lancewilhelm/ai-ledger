@@ -30,6 +30,11 @@
   --tok-write: #ebcb8b;
   --tok-output: #d08770;
   --tok-reason: #b48ead;
+  --hm-0: var(--surface-2);
+  --hm-1: color-mix(in srgb, var(--accent) 34%, var(--surface-2));
+  --hm-2: color-mix(in srgb, var(--accent) 52%, var(--surface-2));
+  --hm-3: color-mix(in srgb, var(--accent) 76%, var(--surface-2));
+  --hm-4: #b9dcbb;
   --radius: 12px;
   --radius-sm: 8px;
   --font: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
@@ -69,6 +74,11 @@
   --tok-write: #c28b37;
   --tok-output: #b8624b;
   --tok-reason: #845f80;
+  --hm-0: #e6ebe7;
+  --hm-1: color-mix(in srgb, var(--accent) 24%, var(--surface-2));
+  --hm-2: color-mix(in srgb, var(--accent) 48%, var(--surface-2));
+  --hm-3: color-mix(in srgb, var(--accent) 74%, var(--surface-2));
+  --hm-4: #2a4434;
   color-scheme: light;
 }
 
@@ -495,6 +505,55 @@ svg text { font-feature-settings: normal; }
 .joy-hover-dot { fill: var(--accent); stroke: var(--surface); stroke-width: 1.5; }
 .joy-hover-pill { fill: var(--surface-2); stroke: var(--border-strong); stroke-width: 1; }
 .joy-hover-time { fill: var(--text); font: 600 11px var(--mono); font-feature-settings: normal; }
+
+/* Activity Heatmap (Year in activity) */
+.heatmap-body { position: relative; }
+.heatmap-placeholder { height: 180px; display: grid; place-items: center; }
+.heatmap-summary { display: flex; align-items: baseline; gap: 6px 14px; flex-wrap: wrap; margin: -2px 0 10px; font-size: 12.5px; color: var(--text-2); }
+.heatmap-summary-big { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; color: var(--text); }
+.heatmap-summary-unit { font-size: 13px; font-weight: 500; color: var(--text-2); }
+.heatmap-summary b { color: var(--text); font-weight: 650; }
+.heatmap-scroll { width: 100%; overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; }
+.heatmap-svg { display: block; overflow: visible; }
+.heatmap-svg text { font-feature-settings: normal; }
+.hm-ax { fill: var(--muted); font: 10px var(--mono); }
+.hm-ax-strong { fill: var(--text-2); font: 600 10px var(--mono); }
+.hm-range-bg { fill: var(--accent-soft); }
+.hm-bracket { stroke: var(--accent); stroke-width: 1.4; fill: none; }
+.hm-bracket-lbl { fill: var(--accent); font: 600 10.5px var(--mono); }
+.hm-wk-bar { fill: var(--accent); opacity: 0.85; transition: opacity 0.1s; }
+.hm-wk-bar.out { fill: var(--border-strong); opacity: 0.55; }
+.hm-wk-bar.hover, .hm-dow-bar.hover { opacity: 1; fill: var(--accent-strong); }
+.hm-dow-track { fill: var(--surface-2); }
+.hm-dow-bar { fill: var(--accent); opacity: 0.8; transition: opacity 0.1s; }
+.hm-dow-bar.peak { opacity: 1; }
+.hm-hit { fill: transparent; cursor: pointer; }
+.hm-cell { cursor: pointer; transition: opacity 0.12s; }
+.hm-cell:hover { stroke: var(--text); stroke-width: 1; }
+.hm-cell.pinned { stroke: var(--text); stroke-width: 1.5; }
+.hm-cell.dim { opacity: 0.22; }
+.hm-l0 { fill: var(--hm-0); background: var(--hm-0); }
+.hm-l1 { fill: var(--hm-1); background: var(--hm-1); }
+.hm-l2 { fill: var(--hm-2); background: var(--hm-2); }
+.hm-l3 { fill: var(--hm-3); background: var(--hm-3); }
+.hm-l4 { fill: var(--hm-4); background: var(--hm-4); }
+.heatmap-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 8px; font-size: 12px; color: var(--muted); min-height: 18px; }
+.heatmap-readout b { color: var(--text); font-weight: 600; }
+.heatmap-legend { display: inline-flex; align-items: center; gap: 3px; font-size: 11.5px; color: var(--muted); flex-shrink: 0; }
+.heatmap-legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.hm-legend-lbl { margin: 0 4px; }
+.heatmap-tooltip {
+  position: absolute; z-index: 40; pointer-events: none;
+  background: var(--bg-elev); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm); padding: 8px 10px; box-shadow: var(--shadow);
+  min-width: 184px; font-size: 12.5px; color: var(--text);
+}
+.hm-tt-title { font-weight: 650; margin-bottom: 4px; white-space: nowrap; }
+.hm-tt-big { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; margin-bottom: 4px; }
+.hm-tt-row { display: flex; align-items: center; gap: 8px; padding: 1px 0; white-space: nowrap; }
+.hm-tt-row span { color: var(--text-2); }
+.hm-tt-row b { margin-left: auto; font-weight: 600; padding-left: 12px; }
+.hm-tt-row.on span, .hm-tt-row.on b { color: var(--accent); }
 
 .bar-hist { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 4px; height: 150px; align-items: end; padding-top: 8px; }
 .bar-hist.turn-hist { grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 8px; height: 140px; }
