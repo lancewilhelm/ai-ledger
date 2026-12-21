@@ -188,7 +188,7 @@ docker exec ai-ledger ai-ledger-server token revoke --id macbook-pro --data /dat
 
 ### Quick Interactive Setup (Recommended)
 
-Run the guided setup script on any macOS or Linux machine. It detects your OS and CPU architecture, installs `ai-ledger-collector` (building from a local clone or downloading from GitHub Releases), checks server connectivity, prompts for your device token, optionally runs an initial sync, and lets you choose whether to install an automatic background service (`launchd` on macOS, `systemd --user` or `crontab` on Linux):
+Run the guided setup script on any macOS or Linux machine. It detects your OS and CPU architecture, installs `ai-ledger-collector` (building from a local clone or downloading from GitHub Releases), checks server connectivity, prompts for your device token, asks which AI harnesses to harvest, optionally runs an initial sync, and lets you choose whether to install an automatic background service (`launchd` on macOS, `systemd --user` or `crontab` on Linux):
 
 ```bash
 # Run directly on any macOS or Linux machine
@@ -204,6 +204,7 @@ Non-interactive flags are also supported for automation (run `./scripts/install-
 ./scripts/install-collector.sh \
   --server http://<server-host>:8484 \
   --token ail_<your-device-token> \
+  --sources claude,codex,t3 \
   --service yes \
   --sync yes \
   --yes
@@ -372,6 +373,38 @@ Useful flags:
 Any pending SQLite schema migrations run automatically inside transactions on startup after creating a `VACUUM INTO` backup.
 
 ---
+
+## Choosing Which Harnesses to Harvest
+
+Each machine chooses its own harnesses. By default the collector harvests every harness that it finds. Run `setup` to pick from a numbered list that shows what the collector found on this machine:
+
+```bash
+ai-ledger-collector setup
+```
+
+```
+   #  On   Harness       ID           On this machine
+   1  [x]  Codex         codex        1415 files, 856.8 MB
+   2  [x]  Claude Code   claude       403 files, 1843.8 MB
+   3  [ ]  Antigravity   antigravity  236 files, 108.4 MB
+   ...
+   9  [x]  Copilot CLI   copilot      installed, no sessions yet
+```
+
+Type numbers or IDs to toggle them, or type `all`, `none`, or `found` (only the harnesses that are installed here). Press Enter to save.
+
+For scripts and remote machines, use `sources` instead:
+
+```bash
+ai-ledger-collector sources                        # list harnesses and their state
+ai-ledger-collector sources disable zed vscode     # stop harvesting these
+ai-ledger-collector sources enable antigravity     # start again
+ai-ledger-collector sources disable all && ai-ledger-collector sources enable claude codex
+```
+
+The harness IDs are `codex`, `claude`, `antigravity`, `t3`, `hermes`, `skishes`, `zed`, `vscode`, and `copilot`. A running collector applies the change on its next sync, with no restart. Turning a harness off stops new uploads only. Files that the server has already archived stay there. Re-running `init` or the install script keeps your choices.
+
+These commands write the `disable_*` fields under `sources` in the config file, so you can also edit them by hand.
 
 ## Collector Configuration & Extra Sources
 

@@ -72,7 +72,7 @@ func Discover(cfg Config) ([]CandidateFile, error) {
 			p := filepath.Join(cfg.Sources.CodexDir, name)
 			if st, err := os.Stat(p); err == nil && st.Size() > 0 {
 				out = append(out, CandidateFile{
-					Source:   "codex_meta",
+					Source:   protocol.SourceCodexMeta,
 					RelPath:  name,
 					AbsPath:  p,
 					FileKind: protocol.FileKindJSONL,
@@ -117,7 +117,7 @@ func Discover(cfg Config) ([]CandidateFile, error) {
 		}
 		if st, err := os.Stat(filepath.Join(cfg.Sources.ClaudeDir, "history.jsonl")); err == nil && st.Size() > 0 {
 			out = append(out, CandidateFile{
-				Source:   "claude_meta",
+				Source:   protocol.SourceClaudeMeta,
 				RelPath:  "history.jsonl",
 				AbsPath:  filepath.Join(cfg.Sources.ClaudeDir, "history.jsonl"),
 				FileKind: protocol.FileKindJSONL,

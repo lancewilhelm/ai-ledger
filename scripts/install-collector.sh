@@ -6,7 +6,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/lancewilhelm/ai-ledger/main/scripts/install-collector.sh | bash
 #
 # Non-interactive example:
-#   ./scripts/install-collector.sh --server http://my-server:8484 --token ail_... --service yes --sync yes --yes
+#   ./scripts/install-collector.sh --server http://my-server:8484 --token ail_... --sources claude,codex --service yes --sync yes --yes
 
 set -euo pipefail
 
@@ -20,6 +20,7 @@ INSTALL_DIR=""
 INTERVAL="3m"
 INSTALL_SERVICE=""
 RUN_SYNC=""
+SOURCES=""
 VERSION="latest"
 FROM_SOURCE=0
 AUTO_YES=0
@@ -64,6 +65,9 @@ Options:
   --interval <dur>      Background sync interval (default: 3m; examples: 60s, 3m, 10m)
   --service <yes|no>    Install as a background service without prompting
   --sync <yes|no>       Run an initial sync now without prompting
+  --sources <ids>       Harvest only these harnesses, comma-separated (e.g. claude,codex,t3).
+                        Without it, an interactive install asks; a non-interactive one keeps
+                        the existing choice (all harnesses on a fresh install).
   --from-source         Build from source instead of downloading a GitHub Release binary
   --version <tag>       Release tag to download (default: latest)
   --update              Update an existing binary atomically and restart its background service
@@ -81,6 +85,7 @@ while [ $# -gt 0 ]; do
     --interval)     INTERVAL="${2:?--interval requires a value}"; shift 2 ;;
     --service)      INSTALL_SERVICE="${2:?--service requires yes or no}"; shift 2 ;;
     --sync)         RUN_SYNC="${2:?--sync requires yes or no}"; shift 2 ;;
+    --sources)      SOURCES="${2:?--sources requires a comma-separated list}"; shift 2 ;;
     --version)      VERSION="${2:?--version requires a value}"; shift 2 ;;
     --from-source)  FROM_SOURCE=1; shift ;;
     --update)       UPDATE_ONLY=1; shift ;;
@@ -534,8 +539,32 @@ configure_collector() {
   ok "Saved config to ~/.config/ai-ledger/collector.json (permissions 0600)"
 
   printf '\n'
-  info "Scanning local AI session directories..."
-  "$BIN_PATH" status || true
+  choose_sources
+}
+
+# choose_sources picks which AI harnesses this machine harvests.
+choose_sources() {
+  # Binaries released before harness selection have no 'sources' command.
+  if ! "$BIN_PATH" sources list >/dev/null 2>&1; then
+    info "Scanning local AI session directories..."
+    "$BIN_PATH" status || true
+    return 0
+  fi
+  if [ -n "$SOURCES" ]; then
+    # The first enable validates every ID before anything is disabled.
+    # shellcheck disable=SC2086 # split the comma list into separate IDs
+    "$BIN_PATH" sources enable ${SOURCES//,/ } >/dev/null || die "Invalid --sources value: ${SOURCES}"
+    "$BIN_PATH" sources disable all >/dev/null
+    # shellcheck disable=SC2086
+    "$BIN_PATH" sources enable ${SOURCES//,/ }
+    return 0
+  fi
+  if [ "$AUTO_YES" = "1" ] || ! has_tty; then
+    info "Harvesting these AI harnesses (change later with: ai-ledger-collector setup):"
+    "$BIN_PATH" sources list || true
+    return 0
+  fi
+  "$BIN_PATH" setup </dev/tty
 }
 
 maybe_offer_claude_retention() {
