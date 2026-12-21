@@ -38,6 +38,9 @@ type Syncer struct {
 	verbose  bool
 }
 
+// SetConfig replaces the config used by later sync passes.
+func (s *Syncer) SetConfig(cfg Config) { s.cfg = cfg }
+
 func NewSyncer(cfg Config, st *State, log *slog.Logger, dryRun bool) *Syncer {
 	if log == nil {
 		log = slog.Default()

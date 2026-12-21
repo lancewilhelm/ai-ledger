@@ -14,7 +14,9 @@ const (
 // Source names for known AI harnesses/tools.
 const (
 	SourceCodex          = "codex"
+	SourceCodexMeta      = "codex_meta"
 	SourceClaude         = "claude"
+	SourceClaudeMeta     = "claude_meta"
 	SourceAntigravity    = "antigravity"
 	SourceAntigravityDB  = "antigravity_db"
 	SourceAntigravityLog = "antigravity_log"

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -24,6 +25,10 @@ func main() {
 	switch os.Args[1] {
 	case "init":
 		runInit(os.Args[2:])
+	case "setup":
+		runSetup(os.Args[2:])
+	case "sources":
+		runSources(os.Args[2:])
 	case "sync":
 		runSync(os.Args[2:])
 	case "daemon":
@@ -50,6 +55,8 @@ func printUsage() {
 
 Usage:
   ai-ledger-collector init --server <url> --token <device-token> [--config <path>]
+  ai-ledger-collector setup [--config <path>]
+  ai-ledger-collector sources [list | enable <id>... | disable <id>...] [--config <path>]
   ai-ledger-collector sync [--config <path>] [--dry-run] [-v|--verbose]
   ai-ledger-collector daemon [--config <path>] [--interval 3m] [-v|--verbose]
   ai-ledger-collector status [--config <path>]
@@ -70,7 +77,8 @@ func runInit(args []string) {
 		fmt.Fprintln(os.Stderr, "error: --token is required")
 		os.Exit(2)
 	}
-	cfg := collector.DefaultConfig()
+	// Keep an existing config's harness choices and paths; only replace the connection.
+	cfg := loadConfigForEdit(*cfgPath)
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(*serverURL), "/")
 	cfg.DeviceToken = strings.TrimSpace(*token)
 
@@ -79,6 +87,116 @@ func runInit(args []string) {
 		os.Exit(1)
 	}
 	fmt.Printf("Wrote collector config to %s\n", *cfgPath)
+}
+
+// loadConfigForEdit returns the config at path, or the defaults when no file exists yet.
+func loadConfigForEdit(path string) collector.Config {
+	cfg, err := collector.LoadConfig(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "load config %s: %v\n", path, err)
+		os.Exit(1)
+	}
+	return cfg
+}
+
+func saveConfigOrExit(path string, cfg collector.Config) {
+	if err := collector.SaveConfig(path, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "save config: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func surveyOrExit(cfg collector.Config) []collector.HarnessStatus {
+	statuses, err := collector.SurveyHarnesses(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "discover: %v\n", err)
+		os.Exit(1)
+	}
+	return statuses
+}
+
+func printEnabledSummary(cfg collector.Config) {
+	var on, off []string
+	for _, h := range collector.Harnesses {
+		if h.Enabled(cfg.Sources) {
+			on = append(on, h.ID)
+		} else {
+			off = append(off, h.ID)
+		}
+	}
+	fmt.Printf("Harvesting: %s\n", joinOrNone(on))
+	fmt.Printf("Skipping:   %s\n", joinOrNone(off))
+	fmt.Println("Running collectors pick this up on their next sync. Files already on the server stay archived.")
+}
+
+func joinOrNone(ids []string) string {
+	if len(ids) == 0 {
+		return "(none)"
+	}
+	return strings.Join(ids, ", ")
+}
+
+func runSetup(args []string) {
+	fs := flag.NewFlagSet("setup", flag.ExitOnError)
+	cfgPath := fs.String("config", collector.DefaultConfigPath(), "config file path")
+	_ = fs.Parse(args)
+
+	cfg := loadConfigForEdit(*cfgPath)
+	statuses := surveyOrExit(cfg)
+	if !collector.RunHarnessSetup(os.Stdin, os.Stdout, &cfg.Sources, statuses) {
+		return
+	}
+	saveConfigOrExit(*cfgPath, cfg)
+	fmt.Printf("\nSaved %s\n", *cfgPath)
+	printEnabledSummary(cfg)
+	if cfg.ServerURL == "" || cfg.DeviceToken == "" {
+		fmt.Println("No server connection is set yet. Run 'ai-ledger-collector init --server ... --token ...' next.")
+	}
+}
+
+func runSources(args []string) {
+	action := "list"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action, args = args[0], args[1:]
+	}
+	fs := flag.NewFlagSet("sources "+action, flag.ExitOnError)
+	cfgPath := fs.String("config", collector.DefaultConfigPath(), "config file path")
+	// Accept flags before, between, or after harness IDs.
+	var ids []string
+	for {
+		_ = fs.Parse(args)
+		if fs.NArg() == 0 {
+			break
+		}
+		ids = append(ids, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+
+	cfg := loadConfigForEdit(*cfgPath)
+	switch action {
+	case "list":
+		statuses := surveyOrExit(cfg)
+		enabled := make([]bool, len(statuses))
+		for i, st := range statuses {
+			enabled[i] = st.Enabled
+		}
+		collector.PrintHarnessTable(os.Stdout, statuses, enabled)
+		fmt.Println("\nChange with 'ai-ledger-collector setup' or 'ai-ledger-collector sources enable|disable <id>...'.")
+	case "enable", "disable":
+		if len(ids) == 0 {
+			fmt.Fprintf(os.Stderr, "usage: ai-ledger-collector sources %s <id>... (ids: %s, all)\n", action, strings.Join(collector.HarnessIDs(), ", "))
+			os.Exit(2)
+		}
+		if err := collector.SetHarnesses(&cfg.Sources, ids, action == "enable"); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(2)
+		}
+		saveConfigOrExit(*cfgPath, cfg)
+		printEnabledSummary(cfg)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown sources action %q (use list, enable, or disable)\n", action)
+		os.Exit(2)
+	}
 }
 
 func loadConfigOrExit(path string) collector.Config {
@@ -156,6 +274,12 @@ func runDaemon(args []string) {
 	defer stop()
 
 	runPass := func() {
+		// Re-read the config each pass so 'setup' and 'sources' changes apply without a restart.
+		if fresh, err := collector.LoadConfig(*cfgPath); err != nil {
+			logger.Warn("reload config failed; keeping previous config", "err", err)
+		} else if fresh.ServerURL != "" && fresh.DeviceToken != "" {
+			syncer.SetConfig(fresh)
+		}
 		stats, err := syncer.SyncOnce(ctx)
 		if err != nil {
 			logger.Warn("sync pass failed", "err", err)
@@ -225,6 +349,15 @@ func runStatus(args []string) {
 	fmt.Printf("Discovered %d files (%.2f MB total):\n", len(files), float64(totalBytes)/(1024*1024))
 	for src, cnt := range counts {
 		fmt.Printf("  %-14s %4d files  %8.2f MB  (%d up-to-date)\n", src, cnt, float64(bytesBySource[src])/(1024*1024), syncedBySource[src])
+	}
+	var skipped []string
+	for _, h := range collector.Harnesses {
+		if !h.Enabled(cfg.Sources) {
+			skipped = append(skipped, h.ID)
+		}
+	}
+	if len(skipped) > 0 {
+		fmt.Printf("\nSkipping harnesses: %s (change with 'ai-ledger-collector setup')\n", strings.Join(skipped, ", "))
 	}
 }
 
