@@ -3,6 +3,7 @@ export type ProviderId =
   | 'openai'
   | 'google'
   | 'hermes'
+  | 'skishes'
   | 't3'
   | 'xai'
   | 'deepseek'
@@ -36,6 +37,8 @@ export const PROVIDER_PALETTES: Record<ProviderId, readonly string[]> = {
   google: ['#4285f4', '#6ba5ff', '#1e60d5', '#38a3f1', '#7b8cff'],
   // Hermes (Nous Research) — warm amber gold
   hermes: ['#f59e0b', '#fbbf24', '#d97706', '#eab308', '#b45309'],
+  // Skishes household agent host — coral red
+  skishes: ['#ef4444', '#f87171', '#dc2626', '#fb7185', '#b91c1c'],
   // T3 Code — T3 violet-purple
   t3: ['#a855f7', '#c084fc', '#7e22ce', '#b968f5', '#9333ea'],
   // xAI / Grok — monochrome titanium slate (visible on both dark & light themes)
@@ -110,6 +113,9 @@ const HARNESS_ALIASES: Record<string, ProviderId> = {
   hermes_agent: 'hermes',
   nous: 'hermes',
   nousresearch: 'hermes',
+
+  skishes: 'skishes',
+  staf: 'skishes',
 
   t3: 't3',
   't3-code': 't3',

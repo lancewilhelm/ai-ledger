@@ -8,7 +8,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/lancewilhelm/ai-ledger</Support>
   <Project>https://github.com/lancewilhelm/ai-ledger</Project>
-  <Overview>Personal, lossless AI usage logger, raw transcript archive, and local monitoring dashboard for Codex, Claude Code, Antigravity, T3 Code, and Hermes.</Overview>
+  <Overview>Personal, lossless AI usage logger, raw transcript archive, and local monitoring dashboard for Codex, Claude Code, Antigravity, T3 Code, Hermes, and Skishes.</Overview>
   <Category>Tools: Status:Stable</Category>
   <WebUI>http://[IP]:[PORT:8484]</WebUI>
   <Config Name="Web UI &amp; Ingest Port" Target="8484" Default="8484" Mode="tcp" Description="HTTP port for the dashboard and collector ingest API. Restrict access via Tailscale or your local LAN." Type="Port" Display="always" Required="true" Mask="false">8484</Config>

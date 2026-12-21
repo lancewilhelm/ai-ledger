@@ -426,7 +426,7 @@ export default function SettingsPage() {
               ))}
             </div>
             <p className="muted small" style={{ marginTop: 12, marginBottom: 0 }}>
-              Note: For <b>Hermes</b> sessions, AI Ledger preserves Hermes&apos;s provider-reported cost unless you save a manual override for that model, in which case your manual rate takes precedence.
+              Note: For <b>Hermes</b> and <b>Skishes</b> sessions, AI Ledger preserves the provider-reported cost, when there is one, unless you save a manual override for that model, in which case your manual rate takes precedence.
             </p>
           </Card>
 

@@ -119,9 +119,25 @@ func (s *Server) RecalculateUsageCosts(ctx context.Context) (updatedEvents int64
 		return s.pricing.EstimateCostWithTier(model, serviceTier, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
 	})
 	if err == nil {
+		// Skishes events may carry a provider-reported cost that the rate table cannot
+		// reproduce, so re-parse its snapshots to restore those costs.
+		s.ReparseSource(ctx, protocol.SourceSkishes)
 		s.invalidateCache()
 	}
 	return updatedEvents, updatedSessions, err
+}
+
+// ReparseSource re-parses every archived file of one source. Parse errors are recorded on the file.
+func (s *Server) ReparseSource(ctx context.Context, source string) {
+	files, err := s.store.ListAllRawFiles(ctx)
+	if err != nil {
+		return
+	}
+	for _, f := range files {
+		if f.Source == source {
+			_ = s.ParseFileNow(ctx, f.ID)
+		}
+	}
 }
 
 func (s *Server) invalidateCache() {

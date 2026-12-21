@@ -20,6 +20,7 @@ const (
 	SourceAntigravityLog = "antigravity_log"
 	SourceT3             = "t3"
 	SourceHermes         = "hermes"
+	SourceSkishes        = "skishes"
 	SourceZed            = "zed"
 	SourceVSCodeChat     = "vscode_chat"
 	SourceCopilotCLI     = "copilot_cli"

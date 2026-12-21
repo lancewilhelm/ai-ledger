@@ -317,6 +317,22 @@ func Discover(cfg Config) ([]CandidateFile, error) {
 		}
 	}
 
+	// 6. Skishes: slim snapshot of ~/.skishes/skishes.db (conversations and usage only)
+	if !cfg.Sources.DisableSkishes && !cfg.Sources.DisableSQLite && dirExists(cfg.Sources.SkishesDir) {
+		sDB := filepath.Join(cfg.Sources.SkishesDir, "skishes.db")
+		if st, err := os.Stat(sDB); err == nil && st.Size() > 0 {
+			out = append(out, CandidateFile{
+				Source:   protocol.SourceSkishes,
+				RelPath:  "skishes.db.zst",
+				AbsPath:  sDB,
+				FileKind: protocol.FileKindSQLiteSnapshot,
+				Size:     st.Size(),
+				Mtime:    maxSQLiteMtime(sDB, st.ModTime().Unix()),
+				IsAppend: false,
+			})
+		}
+	}
+
 	out = discoverEditorSessions(out, cfg.Sources)
 
 	// User-configured extra sources
