@@ -10,7 +10,7 @@ export default function Onboarding({ onAddDevice }: { onAddDevice?: () => void }
         </div>
         <div>
           <h2>Welcome to AI Ledger</h2>
-          <p className="muted">No sessions have been synced yet. Connect a machine running Claude Code, Codex, Antigravity, T3 or Hermes in three steps.</p>
+          <p className="muted">No sessions have been synced yet. Connect a machine running Claude Code, Codex, Antigravity, T3, Hermes or Skishes in three steps.</p>
         </div>
       </div>
       <ol className="steps">

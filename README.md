@@ -35,6 +35,7 @@ Mac / Linux devices (ai-ledger-collector)
   ├── Antigravity  (~/.t3/userdata/providers/antigravity/**/transcript_full.jsonl)
   ├── T3 Code      (~/.t3/userdata/statev2.sqlite slim metadata .zst + usage-model-rates.json)
   ├── Hermes       (~/.hermes/state.db online snapshot .zst)
+  ├── Skishes      (~/.skishes/skishes.db slim conversation snapshot .zst)
   ├── Zed          (threads.db online snapshot and legacy conversation JSON)
   ├── VS Code Chat (workspace and empty-window chat logs, including Copilot)
   └── Copilot CLI  (~/.copilot/session-state/*/events.jsonl)
@@ -388,6 +389,7 @@ The collector configuration lives at `~/.config/ai-ledger/collector.json`. You c
     "antigravity_dir": "~/.t3/userdata/providers/antigravity",
     "t3_dir": "~/.t3/userdata",
     "hermes_dir": "~/.hermes",
+    "skishes_dir": "~/.skishes",
     "full_t3_snapshot": false
   },
   "extra_sources": [
@@ -399,6 +401,16 @@ The collector configuration lives at `~/.config/ai-ledger/collector.json`. You c
   ]
 }
 ```
+
+### Skishes
+
+The collector picks up a [Skishes](https://github.com/lancewilhelm/skishes) host's data folder, `$SKISHES_HOME` or `~/.skishes` by default. Run the collector on the machine that runs the Skishes host. Override the folder with `skishes_dir`, or turn the source off with `disable_skishes`. The collector skips Skishes when `disable_sqlite_snapshots` is enabled.
+
+The collector does not upload the whole `skishes.db`. It copies only threads, messages, and attachment metadata, plus the names of people, agents, and scheduled tasks. Sign-in sessions, password hashes, push subscriptions, memories, outside reads, saved model context, bot settings, and task prompts and scripts stay on the host. Credentials live outside the database, in `secrets.json` and `auth/`, and the collector never reads them.
+
+Each Skishes thread becomes a session, and the agent that it belongs to becomes its project. Another household member's agent shows as `Agent (Person)`. Tool steps become tool calls, and reasoning summaries become thinking text. Skishes saves usage once per answer, summed over the answer's model requests. AI Ledger splits it back into one usage event per request, using the exact counts of the last request, so long-context rates apply to each request rather than to the whole answer. A cost that the provider reported, such as an OpenRouter cost, takes precedence over the rate table unless you save a manual rate for that model. Plan providers (ChatGPT and Claude Subscription) report no cost, so AI Ledger estimates the API-equivalent cost from its rate table.
+
+Skishes runs Claude Code with session persistence off, so Claude Subscription answers are not also counted from `~/.claude/projects`.
 
 ### Zed and Copilot transcripts
 

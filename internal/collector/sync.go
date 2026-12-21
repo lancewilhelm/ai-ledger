@@ -374,6 +374,11 @@ func (s *Syncer) syncSnapshotFile(ctx context.Context, f CandidateFile, progress
 				s.log.Info("extracting slim T3 metadata snapshot", "progress", progress, "source", f.Source, "path", f.RelPath, "source_bytes", f.Size)
 			}
 			snapPath, err = CreateT3MetadataSnapshot(ctx, f.AbsPath)
+		} else if f.Source == protocol.SourceSkishes {
+			if s.verbose {
+				s.log.Info("extracting slim Skishes snapshot", "progress", progress, "source", f.Source, "path", f.RelPath, "source_bytes", f.Size)
+			}
+			snapPath, err = CreateSkishesSnapshot(ctx, f.AbsPath)
 		} else {
 			if s.verbose {
 				s.log.Info("creating SQLite online snapshot", "progress", progress, "source", f.Source, "path", f.RelPath, "bytes", f.Size)

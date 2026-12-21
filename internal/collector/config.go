@@ -28,6 +28,7 @@ type SourcesConfig struct {
 	GeminiDir        string `json:"gemini_dir,omitempty"`
 	T3Dir            string `json:"t3_dir,omitempty"`
 	HermesDir        string `json:"hermes_dir,omitempty"`
+	SkishesDir       string `json:"skishes_dir,omitempty"`
 	ZedDataDir       string `json:"zed_data_dir,omitempty"`
 	ZedConfigDir     string `json:"zed_config_dir,omitempty"`
 	VSCodeUserDir    string `json:"vscode_user_dir,omitempty"`
@@ -39,6 +40,7 @@ type SourcesConfig struct {
 	DisableAG        bool   `json:"disable_antigravity,omitempty"`
 	DisableT3        bool   `json:"disable_t3,omitempty"`
 	DisableHermes    bool   `json:"disable_hermes,omitempty"`
+	DisableSkishes   bool   `json:"disable_skishes,omitempty"`
 	DisableZed       bool   `json:"disable_zed,omitempty"`
 	DisableVSCode    bool   `json:"disable_vscode_chat,omitempty"`
 	DisableCopilot   bool   `json:"disable_copilot_cli,omitempty"`
@@ -77,6 +79,10 @@ func DefaultConfig() Config {
 		vscodeUserDir = filepath.Join(appSupport, "Code", "User")
 		codexBarDir = filepath.Join(appSupport, "CodexBar", "history")
 	}
+	skishesDir := os.Getenv("SKISHES_HOME")
+	if skishesDir == "" {
+		skishesDir = filepath.Join(home, ".skishes")
+	}
 	copilotDir := os.Getenv("COPILOT_HOME")
 	if copilotDir == "" {
 		copilotDir = filepath.Join(home, ".copilot")
@@ -94,6 +100,7 @@ func DefaultConfig() Config {
 			GeminiDir:        filepath.Join(home, ".gemini"),
 			T3Dir:            filepath.Join(home, ".t3", "userdata"),
 			HermesDir:        filepath.Join(home, ".hermes"),
+			SkishesDir:       skishesDir,
 			ZedDataDir:       zedDataDir,
 			ZedConfigDir:     filepath.Join(configDir, "zed"),
 			VSCodeUserDir:    vscodeUserDir,
@@ -177,6 +184,7 @@ func (c *Config) ApplyDefaults() {
 		{&c.Sources.ZedDataDir, def.Sources.ZedDataDir},
 		{&c.Sources.ZedConfigDir, def.Sources.ZedConfigDir},
 		{&c.Sources.VSCodeUserDir, def.Sources.VSCodeUserDir},
+		{&c.Sources.SkishesDir, def.Sources.SkishesDir},
 		{&c.Sources.CopilotDir, def.Sources.CopilotDir},
 		{&c.Sources.CodexBarDir, def.Sources.CodexBarDir},
 		{&c.Sources.LimitsPath, def.Sources.LimitsPath},

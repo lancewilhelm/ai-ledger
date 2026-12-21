@@ -829,13 +829,7 @@ func (s *Server) handleAdminDeletePricingOverride(w http.ResponseWriter, r *http
 		}
 		// If Hermes had archived files and this model may have used Hermes-reported costs,
 		// re-parse Hermes files so provider-reported costs are restored cleanly.
-		if files, ferr := s.store.ListAllRawFiles(r.Context()); ferr == nil {
-			for _, f := range files {
-				if f.Source == protocol.SourceHermes {
-					_ = s.ParseFileNow(r.Context(), f.ID)
-				}
-			}
-		}
+		s.ReparseSource(r.Context(), protocol.SourceHermes)
 	}
 
 	s.invalidateCache()
