@@ -373,7 +373,7 @@ export default function SessionInspector({ id, onClose }: { id: string; onClose:
               <div className="session-meta">
                 <div className="meta-badges">
                   <HarnessBadge harness={s.harness} />
-                  {s.model_primary && <ModelBadge model={s.model_primary} />}
+                  {s.models?.map((m) => <ModelBadge key={m} model={m} />)}
                   {s.is_sidechain && <Badge tone="info">subagent</Badge>}
                   {s.originator && <Badge>{s.originator}</Badge>}
                 </div>

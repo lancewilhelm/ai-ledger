@@ -27,6 +27,24 @@ function SortTh({ label, k, sort, order, onSort, className = '' }: { label: stri
   )
 }
 
+const MAX_MODELS = 2
+
+function ModelsCell({ models }: { models: string[] }) {
+  if (models.length === 0) return <>—</>
+  const hidden = models.length - MAX_MODELS
+  return (
+    <div className="model-list" title={models.join('\n')}>
+      {models.slice(0, MAX_MODELS).map((m, i) => (
+        <span key={m} className={`model-cell ${i > 0 ? 'muted' : ''}`}>
+          <span className="dot" style={{ background: colorFor(m) }} />
+          <span className="ellipsis">{m}</span>
+          {i === MAX_MODELS - 1 && hidden > 0 && <span className="nowrap">+{hidden}</span>}
+        </span>
+      ))}
+    </div>
+  )
+}
+
 export default function SessionsPage() {
   const { filters, refreshKey, openSession, navigate } = useApp()
   const [sort, setSort] = usePersistentState<Sort>('ail-sessions-sort', 'ended_at', SORTS)
@@ -112,14 +130,7 @@ export default function SessionsPage() {
                       <HarnessBadge harness={s.harness} />
                     </td>
                     <td className="hide-md mono small">
-                      {s.model_primary ? (
-                        <span className="model-cell" title={s.model_primary}>
-                          <span className="dot" style={{ background: colorFor(s.model_primary) }} />
-                          <span className="ellipsis">{s.model_primary}</span>
-                        </span>
-                      ) : (
-                        '—'
-                      )}
+                      <ModelsCell models={s.models ?? []} />
                     </td>
                     <td className="hide-md ellipsis small">{s.device_name || '—'}</td>
                     <td className="nowrap small" title={fmtDate(s.ended_at || s.started_at)}>

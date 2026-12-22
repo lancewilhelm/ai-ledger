@@ -102,6 +102,7 @@ type SessionSummary struct {
 	GitBranch            string     `json:"git_branch,omitempty"`
 	Title                string     `json:"title"`
 	ModelPrimary         string     `json:"model_primary"`
+	Models               []string   `json:"models,omitempty"` // every model used, primary first, then by tokens
 	ParentSessionID      string     `json:"parent_session_id,omitempty"`
 	IsSidechain          bool       `json:"is_sidechain"`
 	Originator           string     `json:"originator,omitempty"`
