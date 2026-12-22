@@ -91,7 +91,7 @@ func (r *Registry) parseHermes(ctx context.Context, in FileInput) (*store.Parsed
 			repCost = &v
 		}
 
-		calcCost := r.Pricing.EstimateCost(model, inTok, crTok, cwTok, 0, outTok)
+		calcCost := r.Pricing.EstimateTotalCost(model, inTok, crTok, cwTok, 0, outTok)
 		if !r.Pricing.HasOverride(model) && repCost != nil && *repCost > 0 {
 			calcCost = *repCost
 		} else if calcCost == 0 && repCost != nil {
@@ -314,14 +314,14 @@ func (r *Registry) parseHermes(ctx context.Context, in FileInput) (*store.Parsed
 			}
 			var cost float64
 			if r.Pricing.HasOverride(model) {
-				cost = r.Pricing.EstimateCost(model, inT, crT, cwT, 0, outT)
+				cost = r.Pricing.EstimateTotalCost(model, inT, crT, cwT, 0, outT)
 			} else {
 				cost = actC
 				if cost == 0 {
 					cost = estC
 				}
 				if cost == 0 {
-					cost = r.Pricing.EstimateCost(model, inT, crT, cwT, 0, outT)
+					cost = r.Pricing.EstimateTotalCost(model, inT, crT, cwT, 0, outT)
 				}
 			}
 			ru := usageBySession[hSID]

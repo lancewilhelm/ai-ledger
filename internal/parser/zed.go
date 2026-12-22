@@ -158,7 +158,7 @@ func (r *Registry) parseZed(ctx context.Context, in FileInput) (*store.ParsedFil
 			s.summary.OutputTokens = usage.Output
 			s.summary.CachedInputTokens = usage.CacheRead
 			s.summary.CacheWrite5mTokens = usage.CacheWrite
-			s.summary.EstimatedCostUSD = r.Pricing.EstimateCost(thread.Model.Model, usage.Input, usage.CacheRead, usage.CacheWrite, 0, usage.Output)
+			s.summary.EstimatedCostUSD = r.Pricing.EstimateTotalCost(thread.Model.Model, usage.Input, usage.CacheRead, usage.CacheWrite, 0, usage.Output)
 			// Zed stores cumulative usage without individual API timestamps or model attribution.
 			// The session's last model and update time are the available attribution.
 			bundle.Usage = append(bundle.Usage, protocol.UsageEventRecord{

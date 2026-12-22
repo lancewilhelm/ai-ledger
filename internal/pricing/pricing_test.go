@@ -103,3 +103,62 @@ func TestPriorityAndLongContextPricing(t *testing.T) {
 		t.Fatalf("expected >200k cost 0.435, got %v", longCtx)
 	}
 }
+
+func TestLongContextThresholdsComeFromTheRateTable(t *testing.T) {
+	synced := pricing.NewCalculator()
+	if _, err := synced.LoadT3RatesBytes([]byte(`{
+		"gpt-6.2-sol": {
+			"input_cost_per_token": 0.000002, "output_cost_per_token": 0.00001,
+			"cache_read_input_token_cost": 0.0000001, "cache_creation_input_token_cost": 0.0000025,
+			"input_cost_per_token_priority": 0.000004, "output_cost_per_token_priority": 0.00002,
+			"input_cost_per_token_above_272k_tokens": 0.000004, "output_cost_per_token_above_272k_tokens": 0.000015,
+			"cache_read_input_token_cost_above_272k_tokens": 0.0000002,
+			"input_cost_per_token_above_272k_tokens_priority": 0.000008,
+			"input_cost_per_token_above_272k_tokens_batches": 99
+		},
+		"claude-haiku-5-5": {
+			"input_cost_per_token": 0.0000001, "output_cost_per_token": 0.0000005,
+			"cache_creation_input_token_cost_above_1hr": 0.0000002,
+			"input_cost_per_token_above_100k_tokens": 0.0000005, "output_cost_per_token_above_100k_tokens": 0.0000025,
+			"cache_creation_input_token_cost_above_1hr_above_100k_tokens": 0.000001
+		}
+	}`)); err != nil {
+		t.Fatal(err)
+	}
+	builtin := pricing.NewCalculator()
+
+	near := func(name string, got, want float64) {
+		t.Helper()
+		if math.Abs(got-want) > 1e-9 {
+			t.Errorf("%s: got $%v, want $%v", name, got, want)
+		}
+	}
+	for name, calc := range map[string]*pricing.Calculator{"synced": synced, "builtin": builtin} {
+		// The threshold counts cached tokens and is exclusive.
+		near(name+" sol at 272k", calc.EstimateCost("gpt-6.2-sol", 72_000, 200_000, 0, 0, 10_000), 0.144+0.02+0.1)
+		near(name+" sol above 272k", calc.EstimateCost("gpt-6.2-sol", 100_000, 200_000, 0, 0, 10_000), 0.4+0.04+0.15)
+		near(name+" haiku at 100k", calc.EstimateCost("claude-haiku-5-5", 100_000, 0, 0, 0, 10_000), 0.01+0.005)
+		near(name+" haiku above 100k", calc.EstimateCost("claude-haiku-5-5", 100_000, 0, 0, 100_000, 10_000), 0.05+0.1+0.025)
+		// Totals over many requests say nothing about the size of one prompt.
+		near(name+" thread total", calc.EstimateTotalCost("gpt-6.2-sol", 1_000_000, 0, 0, 0, 0), 2)
+	}
+	near("priority above 272k", synced.EstimateCostWithTier("gpt-6.2-sol", "priority", 300_000, 0, 0, 0, 0), 2.4)
+}
+
+func TestBuiltinRatesForCurrentModels(t *testing.T) {
+	calc := pricing.NewCalculator()
+	for model, want := range map[string][3]float64{ // input, cached input, output
+		"claude-opus-5-6":   {4, 0.2, 20},
+		"claude-sonnet-5-6": {2, 0.1, 10},
+		"claude-fable-5-2":  {8, 0.2, 40},
+		"claude-haiku-5-5":  {0.1, 0.01, 0.5},
+		"gpt-6.3-astra":     {8, 0.4, 40},
+		"gpt-6.2-sol":       {2, 0.1, 10},
+	} {
+		lk := calc.LookupDetailed(model)
+		got := lk.Rate.PerMillion()
+		if lk.MatchType != "exact" || math.Abs(got.Input-want[0])+math.Abs(got.CachedInput-want[1])+math.Abs(got.Output-want[2]) > 1e-6 {
+			t.Errorf("%s: got %s match with %+v, want %v", model, lk.MatchType, got, want)
+		}
+	}
+}

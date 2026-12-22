@@ -109,12 +109,15 @@ func (s *Server) RecalculateUsageCosts(ctx context.Context) (updatedEvents int64
 	updatedEvents, updatedSessions, err = s.store.RecalculateCosts(ctx, func(harness, model, serviceTier string, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64, currentCost float64) (float64, bool) {
 		if harness == protocol.SourceHermes {
 			if s.pricing.HasOverride(model) {
-				return s.pricing.EstimateCostWithTier(model, serviceTier, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
+				return s.pricing.EstimateTotalCost(model, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
 			}
 			if currentCost == 0 {
-				return s.pricing.EstimateCostWithTier(model, serviceTier, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
+				return s.pricing.EstimateTotalCost(model, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
 			}
 			return currentCost, false
+		}
+		if harness == protocol.SourceZed {
+			return s.pricing.EstimateTotalCost(model, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
 		}
 		return s.pricing.EstimateCostWithTier(model, serviceTier, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
 	})

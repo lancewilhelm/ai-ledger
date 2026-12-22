@@ -2,9 +2,12 @@ package pricing
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,21 +23,146 @@ const (
 )
 
 // ModelRate holds per-token USD rates for a model, including optional
-// priority/fast tier rates and long-context (>200k input) rates from LiteLLM tables.
+// priority/fast tier rates and long-context rates from LiteLLM tables.
 type ModelRate struct {
-	InputPerToken               float64 `json:"input_cost_per_token"`
-	OutputPerToken              float64 `json:"output_cost_per_token"`
-	CacheReadPerToken           float64 `json:"cache_read_input_token_cost"`
-	CacheWrite5mPerTok          float64 `json:"cache_creation_input_token_cost"`
-	CacheWrite1hPerTok          float64 `json:"cache_creation_input_token_cost_above_1hr"`
-	InputPerTokenPriority       float64 `json:"input_cost_per_token_priority,omitempty"`
-	OutputPerTokenPriority      float64 `json:"output_cost_per_token_priority,omitempty"`
-	CacheReadPerTokenPriority   float64 `json:"cache_read_input_token_cost_priority,omitempty"`
-	CacheWritePerTokenPriority  float64 `json:"cache_creation_input_token_cost_priority,omitempty"`
-	InputPerTokenAbove200k      float64 `json:"input_cost_per_token_above_200k_tokens,omitempty"`
-	OutputPerTokenAbove200k     float64 `json:"output_cost_per_token_above_200k_tokens,omitempty"`
-	CacheReadPerTokenAbove200k  float64 `json:"cache_read_input_token_cost_above_200k_tokens,omitempty"`
-	CacheWritePerTokenAbove200k float64 `json:"cache_creation_input_token_cost_above_200k_tokens,omitempty"`
+	InputPerToken              float64 `json:"input_cost_per_token"`
+	OutputPerToken             float64 `json:"output_cost_per_token"`
+	CacheReadPerToken          float64 `json:"cache_read_input_token_cost"`
+	CacheWrite5mPerTok         float64 `json:"cache_creation_input_token_cost"`
+	CacheWrite1hPerTok         float64 `json:"cache_creation_input_token_cost_above_1hr"`
+	InputPerTokenPriority      float64 `json:"input_cost_per_token_priority,omitempty"`
+	OutputPerTokenPriority     float64 `json:"output_cost_per_token_priority,omitempty"`
+	CacheReadPerTokenPriority  float64 `json:"cache_read_input_token_cost_priority,omitempty"`
+	CacheWritePerTokenPriority float64 `json:"cache_creation_input_token_cost_priority,omitempty"`
+	// LongContext holds the rates that replace the ones above for large prompts,
+	// sorted by ascending threshold.
+	LongContext []LongContextRate `json:"-"`
+}
+
+// LongContextRate holds the per-token rates of requests whose whole prompt, cached tokens
+// included, is larger than AboveTokens. Zero rates fall back to the standard ones.
+type LongContextRate struct {
+	AboveTokens int64
+	Standard    tokenRates
+	Priority    tokenRates
+}
+
+// tokenRates is one complete or partial set of per-token rates.
+type tokenRates struct {
+	input, output, cacheRead, cacheWrite5m, cacheWrite1h float64
+}
+
+// overlay returns t with every rate that o sets. A new 5-minute cache write rate also
+// scales the 1-hour rate when o does not set one.
+func (t tokenRates) overlay(o tokenRates) tokenRates {
+	if o.cacheWrite5m > 0 && o.cacheWrite1h == 0 && t.cacheWrite5m > 0 {
+		o.cacheWrite1h = o.cacheWrite5m * (t.cacheWrite1h / t.cacheWrite5m)
+	}
+	pick := func(base, over float64) float64 {
+		if over > 0 {
+			return over
+		}
+		return base
+	}
+	return tokenRates{
+		input:        pick(t.input, o.input),
+		output:       pick(t.output, o.output),
+		cacheRead:    pick(t.cacheRead, o.cacheRead),
+		cacheWrite5m: pick(t.cacheWrite5m, o.cacheWrite5m),
+		cacheWrite1h: pick(t.cacheWrite1h, o.cacheWrite1h),
+	}
+}
+
+func (t tokenRates) hasBaseRate() bool { return t.input > 0 || t.output > 0 }
+
+// longContextKey matches LiteLLM keys such as input_cost_per_token_above_272k_tokens_priority.
+var longContextKey = regexp.MustCompile(`^(input_cost_per_token|output_cost_per_token|cache_read_input_token_cost|cache_creation_input_token_cost|cache_creation_input_token_cost_above_1hr)_above_(\d+)k_tokens(_priority)?$`)
+
+// UnmarshalJSON reads a LiteLLM rate entry, whose long-context thresholds are part of the key names.
+func (r *ModelRate) UnmarshalJSON(raw []byte) error {
+	type plain ModelRate
+	var base plain
+	if err := json.Unmarshal(raw, &base); err != nil {
+		return err
+	}
+	*r = ModelRate(base)
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	tiers := map[int64]*LongContextRate{}
+	for key, value := range fields {
+		m := longContextKey.FindStringSubmatch(key)
+		if m == nil {
+			continue
+		}
+		thousands, err := strconv.ParseInt(m[2], 10, 32)
+		if err != nil {
+			continue
+		}
+		var rate float64
+		if err := json.Unmarshal(value, &rate); err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		above := thousands * 1000
+		tier := tiers[above]
+		if tier == nil {
+			tier = &LongContextRate{AboveTokens: above}
+			tiers[above] = tier
+		}
+		set := &tier.Standard
+		if m[3] != "" {
+			set = &tier.Priority
+		}
+		switch m[1] {
+		case "input_cost_per_token":
+			set.input = rate
+		case "output_cost_per_token":
+			set.output = rate
+		case "cache_read_input_token_cost":
+			set.cacheRead = rate
+		case "cache_creation_input_token_cost":
+			set.cacheWrite5m = rate
+		case "cache_creation_input_token_cost_above_1hr":
+			set.cacheWrite1h = rate
+		}
+	}
+	for _, tier := range tiers {
+		r.LongContext = append(r.LongContext, *tier)
+	}
+	sort.Slice(r.LongContext, func(i, j int) bool {
+		return r.LongContext[i].AboveTokens < r.LongContext[j].AboveTokens
+	})
+	return nil
+}
+
+// ratesFor returns the rates of one request with the given service tier and prompt size.
+func (r ModelRate) ratesFor(serviceTier string, promptTokens int64) tokenRates {
+	rates := tokenRates{
+		input:        r.InputPerToken,
+		output:       r.OutputPerToken,
+		cacheRead:    r.CacheReadPerToken,
+		cacheWrite5m: r.CacheWrite5mPerTok,
+		cacheWrite1h: r.CacheWrite1hPerTok,
+	}
+	var long LongContextRate
+	for _, tier := range r.LongContext {
+		if promptTokens > tier.AboveTokens {
+			long = tier
+		}
+	}
+	priority := tokenRates{
+		input:        r.InputPerTokenPriority,
+		output:       r.OutputPerTokenPriority,
+		cacheRead:    r.CacheReadPerTokenPriority,
+		cacheWrite5m: r.CacheWritePerTokenPriority,
+	}
+	tier := strings.ToLower(strings.TrimSpace(serviceTier))
+	if (tier == "priority" || tier == "fast") && priority.hasBaseRate() {
+		return rates.overlay(priority).overlay(long.Priority)
+	}
+	return rates.overlay(long.Standard)
 }
 
 // PerMillionRates holds USD rates per 1,000,000 tokens for display and editing.
@@ -124,7 +252,8 @@ type CatalogEntry struct {
 }
 
 // Calculator computes estimated USD cost for usage events with transparent source precedence:
-//   manual override > custom AI_LEDGER_RATES_FILE > synced T3 usage-model-rates.json > built-in defaults.
+//
+//	manual override > custom AI_LEDGER_RATES_FILE > synced T3 usage-model-rates.json > built-in defaults.
 type Calculator struct {
 	mu              sync.RWMutex
 	builtin         map[string]ModelRate
@@ -538,64 +667,30 @@ func (c *Calculator) EstimateCost(model string, input, cachedRead, cacheWrite5m,
 	return c.EstimateCostWithTier(model, "", input, cachedRead, cacheWrite5m, cacheWrite1h, output)
 }
 
-// EstimateCostWithTier calculates USD cost for a single usage event, applying
-// priority/fast tier rates or >200k long-context rates when present in the rate table.
+// EstimateCostWithTier calculates USD cost for a single request, applying priority/fast tier
+// rates and long-context rates when the rate table has them.
 func (c *Calculator) EstimateCostWithTier(model, serviceTier string, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64) float64 {
+	input = max(input, 0)
+	return c.estimate(model, serviceTier, input+cachedRead+cacheWrite5m+cacheWrite1h, input, cachedRead, cacheWrite5m, cacheWrite1h, output)
+}
+
+// EstimateTotalCost calculates USD cost for tokens summed over an unknown number of requests,
+// such as a whole thread. The size of each prompt is unknown, so long-context rates do not apply.
+func (c *Calculator) EstimateTotalCost(model string, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64) float64 {
+	return c.estimate(model, "", 0, max(input, 0), cachedRead, cacheWrite5m, cacheWrite1h, output)
+}
+
+func (c *Calculator) estimate(model, serviceTier string, promptTokens, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64) float64 {
 	rate, ok := c.Lookup(model)
 	if !ok {
 		return 0
 	}
-	if input < 0 {
-		input = 0
-	}
-	inRate := rate.InputPerToken
-	outRate := rate.OutputPerToken
-	crRate := rate.CacheReadPerToken
-	cw5Rate := rate.CacheWrite5mPerTok
-	cw1Rate := rate.CacheWrite1hPerTok
-
-	tier := strings.ToLower(strings.TrimSpace(serviceTier))
-	totalContext := input + cachedRead + cacheWrite5m + cacheWrite1h
-	if (tier == "priority" || tier == "fast") && (rate.InputPerTokenPriority > 0 || rate.OutputPerTokenPriority > 0) {
-		if rate.InputPerTokenPriority > 0 {
-			inRate = rate.InputPerTokenPriority
-		}
-		if rate.OutputPerTokenPriority > 0 {
-			outRate = rate.OutputPerTokenPriority
-		}
-		if rate.CacheReadPerTokenPriority > 0 {
-			crRate = rate.CacheReadPerTokenPriority
-		}
-		if rate.CacheWritePerTokenPriority > 0 {
-			cw5Rate = rate.CacheWritePerTokenPriority
-			if cw1Rate > 0 && rate.CacheWrite5mPerTok > 0 {
-				cw1Rate = cw5Rate * (rate.CacheWrite1hPerTok / rate.CacheWrite5mPerTok)
-			}
-		}
-	} else if totalContext > 200_000 && (rate.InputPerTokenAbove200k > 0 || rate.OutputPerTokenAbove200k > 0) {
-		if rate.InputPerTokenAbove200k > 0 {
-			inRate = rate.InputPerTokenAbove200k
-		}
-		if rate.OutputPerTokenAbove200k > 0 {
-			outRate = rate.OutputPerTokenAbove200k
-		}
-		if rate.CacheReadPerTokenAbove200k > 0 {
-			crRate = rate.CacheReadPerTokenAbove200k
-		}
-		if rate.CacheWritePerTokenAbove200k > 0 {
-			cw5Rate = rate.CacheWritePerTokenAbove200k
-			if cw1Rate > 0 && rate.CacheWrite5mPerTok > 0 {
-				cw1Rate = cw5Rate * (rate.CacheWrite1hPerTok / rate.CacheWrite5mPerTok)
-			}
-		}
-	}
-
-	cost := float64(input)*inRate +
-		float64(cachedRead)*crRate +
-		float64(cacheWrite5m)*cw5Rate +
-		float64(cacheWrite1h)*cw1Rate +
-		float64(output)*outRate
-	return cost
+	r := rate.ratesFor(serviceTier, promptTokens)
+	return float64(input)*r.input +
+		float64(cachedRead)*r.cacheRead +
+		float64(cacheWrite5m)*r.cacheWrite5m +
+		float64(cacheWrite1h)*r.cacheWrite1h +
+		float64(output)*r.output
 }
 
 func normalizeKey(s string) string {
@@ -622,17 +717,45 @@ func ratePerM(inM, outM, readM, write5mM, write1hM float64) ModelRate {
 	}
 }
 
+// withLongContext adds rates for prompts above a threshold, as multiples of the standard rates.
+// inputMult also applies to cache reads and writes.
+func (r ModelRate) withLongContext(aboveTokens int64, inputMult, outputMult float64) ModelRate {
+	r.LongContext = []LongContextRate{{
+		AboveTokens: aboveTokens,
+		Standard: tokenRates{
+			input:        r.InputPerToken * inputMult,
+			output:       r.OutputPerToken * outputMult,
+			cacheRead:    r.CacheReadPerToken * inputMult,
+			cacheWrite5m: r.CacheWrite5mPerTok * inputMult,
+			cacheWrite1h: r.CacheWrite1hPerTok * inputMult,
+		},
+	}}
+	return r
+}
+
+// openAILong adds OpenAI's long-context rates, which cost 2x input and 1.5x output above 272k tokens.
+func openAILong(r ModelRate) ModelRate { return r.withLongContext(272_000, 2, 1.5) }
+
 func builtinRates() map[string]ModelRate {
 	return map[string]ModelRate{
-		// Anthropic Claude
-		"claude-opus-5-5":   ratePerM(15.0, 75.0, 1.5, 18.75, 30.0),
-		"claude-opus-5":     ratePerM(15.0, 75.0, 1.5, 18.75, 30.0),
-		"claude-sonnet-5-5": ratePerM(3.0, 15.0, 0.3, 3.75, 6.0),
+		// Anthropic Claude: https://platform.claude.com/docs/en/about-claude/pricing
+		"claude-fable-5-2":  ratePerM(8.0, 40.0, 0.2, 10.0, 16.0),
+		"claude-fable-5-1":  ratePerM(10.0, 50.0, 0.25, 12.5, 20.0),
+		"claude-fable-5":    ratePerM(10.0, 50.0, 1.0, 12.5, 20.0),
+		"claude-mythos-5-2": ratePerM(8.0, 40.0, 0.2, 10.0, 16.0),
+		"claude-mythos-5-1": ratePerM(10.0, 50.0, 0.25, 12.5, 20.0),
+		"claude-mythos-5":   ratePerM(10.0, 50.0, 1.0, 12.5, 20.0),
+		"claude-opus-5-6":   ratePerM(4.0, 20.0, 0.2, 5.0, 8.0),
+		"claude-opus-5-5":   ratePerM(4.0, 20.0, 0.2, 5.0, 8.0),
+		"claude-opus-5":     ratePerM(5.0, 25.0, 0.5, 6.25, 10.0),
+		"claude-sonnet-5-6": ratePerM(2.0, 10.0, 0.1, 2.5, 4.0),
+		"claude-sonnet-5-5": ratePerM(2.0, 10.0, 0.1, 2.5, 4.0),
 		"claude-sonnet-5":   ratePerM(2.0, 10.0, 0.2, 2.5, 4.0),
-		"claude-haiku-5-5":  ratePerM(1.0, 5.0, 0.1, 1.25, 2.0),
-		"claude-fable-5-2":  ratePerM(5.0, 25.0, 0.5, 6.25, 10.0),
-		"claude-opus-4-6":   ratePerM(15.0, 75.0, 1.5, 18.75, 30.0),
-		"claude-opus-4.6":   ratePerM(15.0, 75.0, 1.5, 18.75, 30.0),
+		"claude-haiku-5-5":  ratePerM(0.1, 0.5, 0.01, 0.125, 0.2).withLongContext(100_000, 5, 5),
+		"claude-opus-4-8":   ratePerM(5.0, 25.0, 0.5, 6.25, 10.0),
+		"claude-opus-4-7":   ratePerM(5.0, 25.0, 0.5, 6.25, 10.0),
+		"claude-opus-4-6":   ratePerM(5.0, 25.0, 0.5, 6.25, 10.0),
+		"claude-opus-4.6":   ratePerM(5.0, 25.0, 0.5, 6.25, 10.0),
 		"claude-opus-4-5":   ratePerM(5.0, 25.0, 0.5, 6.25, 10.0),
 		"claude-opus-4-1":   ratePerM(15.0, 75.0, 1.5, 18.75, 30.0),
 		"claude-opus-4":     ratePerM(15.0, 75.0, 1.5, 18.75, 30.0),
@@ -643,15 +766,24 @@ func builtinRates() map[string]ModelRate {
 		"claude-3-5-sonnet": ratePerM(3.0, 15.0, 0.3, 3.75, 6.0),
 		"claude-3-5-haiku":  ratePerM(0.8, 4.0, 0.08, 1.0, 1.6),
 
-		// OpenAI / Codex
-		"gpt-6.2-sol":        ratePerM(10.0, 50.0, 1.0, 12.5, 12.5),
-		"gpt-6.2-astra":      ratePerM(10.0, 50.0, 1.0, 12.5, 12.5),
-		"gpt-6.1-terra":      ratePerM(10.0, 50.0, 1.0, 12.5, 12.5),
-		"gpt-6.1-sol":        ratePerM(10.0, 50.0, 1.0, 12.5, 12.5),
-		"gpt-6-astra":        ratePerM(10.0, 50.0, 1.0, 12.5, 12.5),
-		"gpt-6-sol":          ratePerM(10.0, 50.0, 1.0, 12.5, 12.5),
-		"gpt-6-luna":         ratePerM(2.5, 15.0, 0.25, 3.125, 3.125),
-		"gpt-5.4":            ratePerM(2.5, 15.0, 0.25, 2.5, 2.5),
+		// OpenAI / Codex: https://developers.openai.com/api/docs/pricing
+		"gpt-6.3-astra":      openAILong(ratePerM(8.0, 40.0, 0.4, 10.0, 10.0)),
+		"gpt-6.2-astra":      openAILong(ratePerM(8.0, 40.0, 0.4, 10.0, 10.0)),
+		"gpt-6.2-sol":        openAILong(ratePerM(2.0, 10.0, 0.1, 2.5, 2.5)),
+		"gpt-6.1-terra":      openAILong(ratePerM(1.0, 5.0, 0.05, 1.25, 1.25)),
+		"gpt-6.1-sol":        openAILong(ratePerM(2.0, 10.0, 0.1, 2.5, 2.5)),
+		"gpt-6-astra":        openAILong(ratePerM(10.0, 50.0, 1.0, 12.5, 12.5)),
+		"gpt-6-sol":          openAILong(ratePerM(2.0, 10.0, 0.2, 2.5, 2.5)),
+		"gpt-6-luna":         openAILong(ratePerM(0.1, 0.5, 0.01, 0.125, 0.125)),
+		"gpt-5.6-sol":        openAILong(ratePerM(5.0, 30.0, 0.5, 6.25, 6.25)),
+		"gpt-5.6-terra":      openAILong(ratePerM(2.0, 12.0, 0.2, 2.5, 2.5)),
+		"gpt-5.6-luna":       openAILong(ratePerM(0.2, 1.2, 0.02, 0.25, 0.25)),
+		"gpt-5.5-pro":        openAILong(ratePerM(30.0, 180.0, 30.0, 30.0, 30.0)),
+		"gpt-5.5":            openAILong(ratePerM(5.0, 30.0, 0.5, 5.0, 5.0)),
+		"gpt-5.4-pro":        openAILong(ratePerM(30.0, 180.0, 30.0, 30.0, 30.0)),
+		"gpt-5.4":            openAILong(ratePerM(2.5, 15.0, 0.25, 2.5, 2.5)),
+		"gpt-5.4-mini":       ratePerM(0.75, 4.5, 0.075, 0.75, 0.75),
+		"gpt-5.4-nano":       ratePerM(0.2, 1.25, 0.02, 0.2, 0.2),
 		"gpt-5.3-codex":      ratePerM(1.75, 14.0, 0.175, 1.75, 1.75),
 		"gpt-5.2-codex":      ratePerM(1.75, 14.0, 0.175, 1.75, 1.75),
 		"gpt-5.2":            ratePerM(1.75, 14.0, 0.175, 1.75, 1.75),
