@@ -518,6 +518,8 @@ func (s *Server) handleExportTraining(w http.ResponseWriter, r *http.Request) {
 			Order:  "asc",
 			Limit:  pageSize,
 			Offset: offset,
+			// Exports whole transcripts, so leave out sessions that only visited the model.
+			PrimaryModelOnly: true,
 		})
 		if err != nil || len(sessions) == 0 {
 			break

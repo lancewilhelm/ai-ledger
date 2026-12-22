@@ -1078,7 +1078,21 @@ func buildUsageWhere(f QueryFilter) (string, []any) {
 	return " WHERE " + strings.Join(conds, " AND "), args
 }
 
+// sessionModelsSQL lists the models that session s used. Usage events are the source;
+// sessions without API calls, such as VS Code Chat transcripts, fall back to their messages.
+const sessionModelsSQL = `
+	SELECT h.model FROM session_usage_hourly h WHERE h.session_id = s.id
+	UNION ALL
+	SELECT m.model FROM messages m WHERE s.api_call_count = 0 AND m.session_id = s.id`
+
+// buildSessionWhere matches a model filter against each session's primary model.
 func buildSessionWhere(f QueryFilter) (string, []any) {
+	return buildSessionWhereModels(f, false)
+}
+
+// buildSessionWhereModels can also match any model that a session used, for both the model
+// filter and the text query.
+func buildSessionWhereModels(f QueryFilter, anyModel bool) (string, []any) {
 	var conds []string
 	var args []any
 	if f.From != nil {
@@ -1099,8 +1113,13 @@ func buildSessionWhere(f QueryFilter) (string, []any) {
 		args = append(args, f.Harness)
 	}
 	if f.Model != "" {
-		conds = append(conds, "s.model_primary = ?")
-		args = append(args, f.Model)
+		if anyModel {
+			conds = append(conds, "(s.model_primary = ? OR ? IN ("+sessionModelsSQL+"))")
+			args = append(args, f.Model, f.Model)
+		} else {
+			conds = append(conds, "s.model_primary = ?")
+			args = append(args, f.Model)
+		}
 	}
 	if f.Project != "" {
 		conds = append(conds, "s.project_name = ?")
@@ -1108,8 +1127,13 @@ func buildSessionWhere(f QueryFilter) (string, []any) {
 	}
 	if f.Query != "" {
 		like := "%" + f.Query + "%"
-		conds = append(conds, "(s.title LIKE ? OR s.project_name LIKE ? OR s.project_path LIKE ? OR s.native_id LIKE ? OR s.model_primary LIKE ?)")
+		match := "s.title LIKE ? OR s.project_name LIKE ? OR s.project_path LIKE ? OR s.native_id LIKE ? OR s.model_primary LIKE ?"
 		args = append(args, like, like, like, like, like)
+		if anyModel {
+			match += " OR EXISTS (SELECT 1 FROM (" + sessionModelsSQL + ") WHERE model LIKE ?)"
+			args = append(args, like)
+		}
+		conds = append(conds, "("+match+")")
 	}
 	if len(conds) == 0 {
 		return "", nil
@@ -1601,7 +1625,7 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, params SessionListParams
 		offset = 0
 	}
 
-	whereS, argsS := buildSessionWhere(params.Filter)
+	whereS, argsS := buildSessionWhereModels(params.Filter, !params.PrimaryModelOnly)
 
 	var total int64
 	if err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions s JOIN devices d ON d.id = s.device_id`+whereS, argsS...).Scan(&total); err != nil {
@@ -1655,7 +1679,60 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, params SessionListParams
 		}
 		out = append(out, *sess)
 	}
-	return out, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err := s.loadSessionModels(ctx, out); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+// loadSessionModels fills Models on each session: the primary model first, then the others by tokens.
+func (s *SQLiteStore) loadSessionModels(ctx context.Context, sessions []protocol.SessionSummary) error {
+	if len(sessions) == 0 {
+		return nil
+	}
+	byID := make(map[string]*protocol.SessionSummary, len(sessions))
+	ids := make([]any, 0, len(sessions))
+	for i := range sessions {
+		sess := &sessions[i]
+		byID[sess.ID] = sess
+		ids = append(ids, sess.ID)
+		if sess.ModelPrimary != "" {
+			sess.Models = []string{sess.ModelPrimary}
+		}
+	}
+	in := "(?" + strings.Repeat(",?", len(ids)-1) + ")"
+	rows, err := s.reader().QueryContext(ctx, `
+		SELECT session_id, model, SUM(tokens) AS total FROM (
+			SELECT session_id, model,
+				input_tokens + cached_input_tokens + cache_write_5m_tokens + cache_write_1h_tokens + output_tokens AS tokens
+			FROM session_usage_hourly WHERE session_id IN `+in+`
+			UNION ALL
+			SELECT m.session_id, m.model, 0
+			FROM sessions s JOIN messages m ON m.session_id = s.id
+			WHERE s.api_call_count = 0 AND s.id IN `+in+`
+		)
+		WHERE model NOT IN ('', '<synthetic>')
+		GROUP BY session_id, model
+		ORDER BY total DESC, model
+	`, append(append([]any{}, ids...), ids...)...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, model string
+		var total int64
+		if err := rows.Scan(&id, &model, &total); err != nil {
+			return err
+		}
+		if sess := byID[id]; model != sess.ModelPrimary {
+			sess.Models = append(sess.Models, model)
+		}
+	}
+	return rows.Err()
 }
 
 type rowScanner interface {
@@ -1713,8 +1790,13 @@ func (s *SQLiteStore) GetSessionDetail(ctx context.Context, sessionID string) (*
 		return nil, err
 	}
 
+	withModels := []protocol.SessionSummary{*sess}
+	if err := s.loadSessionModels(ctx, withModels); err != nil {
+		return nil, err
+	}
+
 	detail := &protocol.SessionDetail{
-		Session:   *sess,
+		Session:   withModels[0],
 		Messages:  []protocol.MessageRecord{},
 		ToolCalls: []protocol.ToolCallRecord{},
 		Usage:     []protocol.UsageEventRecord{},

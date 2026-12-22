@@ -25,6 +25,10 @@ type SessionListParams struct {
 	Order  string // desc, asc
 	Limit  int
 	Offset int
+
+	// PrimaryModelOnly restricts a model filter to sessions whose main model matches.
+	// By default a session matches when it used the model at any point.
+	PrimaryModelOnly bool
 }
 
 // ParsedFileBundle holds all normalized records extracted from a single raw archived file.

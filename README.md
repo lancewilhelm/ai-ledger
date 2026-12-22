@@ -527,7 +527,7 @@ Schema changes are managed by versioned SQL files in `internal/store/migrations/
 | `GET /api/overview` | Aggregate totals, archive stats, and top breakdowns |
 | `GET /api/timeseries` | Time-bucketed tokens, cost, and calls (`bucket=hour\|day\|week`, `group_by=harness\|model\|device\|project`, `tz_offset=<minutes east of UTC>` for local day and week buckets; weeks are keyed by their Monday) |
 | `GET /api/breakdown` | Detailed breakdown (`by=harness\|model\|device\|project`) |
-| `GET /api/sessions` | Paginated sessions list with filters and sorting |
+| `GET /api/sessions` | Paginated sessions list with filters and sorting. `models` lists every model that a session used, and `model=` matches any of them |
 | `GET /api/sessions/{id}` | Session detail: messages, thinking blocks, tool calls, usage events, rate limits |
 | `GET /api/sessions/{id}/raw` | Download the original archived source file |
 | `GET /api/search?q=...` | Full-text FTS5 search across all messages and thinking blocks |

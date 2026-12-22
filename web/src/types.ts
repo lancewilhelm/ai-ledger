@@ -46,6 +46,8 @@ export interface SessionSummary {
   git_branch?: string
   title: string
   model_primary: string
+  /** Every model used, primary first. */
+  models?: string[]
   parent_session_id?: string
   is_sidechain: boolean
   originator?: string
