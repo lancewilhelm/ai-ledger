@@ -187,6 +187,11 @@ func (s *Server) handleWrapped(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		factors, _, err := s.store.GetEnergySettings(ctx)
+		if err != nil {
+			return nil, err
+		}
+
 		return analytics.BuildWrapped(
 			usage,
 			allTime,
@@ -201,6 +206,7 @@ func (s *Server) handleWrapped(w http.ResponseWriter, r *http.Request) {
 				MaxJoyDays:          maxJoyDays,
 				PrecomputedTurns:    turns,
 				UsePrecomputedTurns: true,
+				Energy:              factors,
 			},
 		), nil
 	})

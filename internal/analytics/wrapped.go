@@ -5,6 +5,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/lancewilhelm/ai-ledger/internal/energy"
 	"github.com/lancewilhelm/ai-ledger/internal/protocol"
 	"github.com/lancewilhelm/ai-ledger/internal/store"
 )
@@ -24,6 +25,7 @@ type WrappedOptions struct {
 	MaxJoyDays          int // defaults to 31
 	PrecomputedTurns    []store.AnalyticsTurnRecord
 	UsePrecomputedTurns bool
+	Energy              protocol.EnergySettings
 }
 
 // BuildWrapped computes the full Wrapped breakdown (concurrency joyplot, activity rhythm,
@@ -250,6 +252,9 @@ func BuildWrapped(
 		tokOutput += r.OutputTokens
 		tokReasoning += r.ReasoningTokens
 		totalCost += r.EstimatedCostUSD
+		resp.Energy.Add(energy.Estimate(opts.Energy, m, energy.Tokens{
+			Input: r.InputTokens, CacheWrite: cw, CachedInput: r.CachedInputTokens, Output: r.OutputTokens,
+		}))
 
 		ma := models[m]
 		if ma == nil {

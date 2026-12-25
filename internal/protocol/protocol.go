@@ -282,6 +282,45 @@ type ArchiveSummary struct {
 	LastUpdatedAt *time.Time `json:"last_updated_at,omitempty"`
 }
 
+// EnergyEstimate is estimated provider-side electricity use, in watt-hours.
+type EnergyEstimate struct {
+	EnergyWh     float64 `json:"energy_wh"`
+	EnergyLowWh  float64 `json:"energy_low_wh"`
+	EnergyHighWh float64 `json:"energy_high_wh"`
+}
+
+// Add accumulates another estimate.
+func (e *EnergyEstimate) Add(o EnergyEstimate) {
+	e.EnergyWh += o.EnergyWh
+	e.EnergyLowWh += o.EnergyLowWh
+	e.EnergyHighWh += o.EnergyHighWh
+}
+
+// EnergyFactors holds the energy per token type, in Wh per 1,000,000 tokens.
+type EnergyFactors struct {
+	InputPerM       float64 `json:"input_per_m"`
+	CacheWritePerM  float64 `json:"cache_write_per_m"`
+	CachedInputPerM float64 `json:"cached_input_per_m"`
+	OutputPerM      float64 `json:"output_per_m"`
+}
+
+// EnergySettings holds the factors behind every energy estimate. The factors describe
+// large models. The scales convert them for medium and small models.
+type EnergySettings struct {
+	Low         EnergyFactors `json:"low"`
+	Central     EnergyFactors `json:"central"`
+	High        EnergyFactors `json:"high"`
+	MediumScale float64       `json:"medium_scale"`
+	SmallScale  float64       `json:"small_scale"`
+}
+
+// EnergySettingsResponse is returned by GET /api/energy.
+type EnergySettingsResponse struct {
+	Settings   EnergySettings `json:"settings"`
+	Defaults   EnergySettings `json:"defaults"`
+	Customized bool           `json:"customized"`
+}
+
 type UsageAggregate struct {
 	SessionCount       int64   `json:"session_count"`
 	MessageCount       int64   `json:"message_count"`
@@ -297,6 +336,7 @@ type UsageAggregate struct {
 	CacheHitRate       float64 `json:"cache_hit_rate"`
 	EstimatedCostUSD   float64 `json:"estimated_cost_usd"`
 	ReportedCostUSD    float64 `json:"reported_cost_usd"`
+	EnergyEstimate
 }
 
 type BreakdownRow struct {
@@ -314,6 +354,7 @@ type BreakdownRow struct {
 	CacheHitRate       float64 `json:"cache_hit_rate"`
 	EstimatedCostUSD   float64 `json:"estimated_cost_usd"`
 	CostShare          float64 `json:"cost_share"`
+	EnergyEstimate
 }
 
 type TimeseriesPoint struct {
@@ -329,6 +370,7 @@ type TimeseriesPoint struct {
 	ReasoningTokens    int64   `json:"reasoning_tokens"`
 	TotalTokens        int64   `json:"total_tokens"`
 	EstimatedCostUSD   float64 `json:"estimated_cost_usd"`
+	EnergyEstimate
 }
 
 type SearchHit struct {
@@ -598,6 +640,7 @@ type WrappedResponse struct {
 	ModelSwitches int                     `json:"model_switches"`
 	Tokens        WrappedTokens           `json:"tokens"`
 	Cost          float64                 `json:"cost"`
+	Energy        EnergyEstimate          `json:"energy"`
 	CacheShare    *float64                `json:"cache_share,omitempty"`
 	SubShare      *float64                `json:"sub_share,omitempty"`
 	Hours         []int64                 `json:"hours"`

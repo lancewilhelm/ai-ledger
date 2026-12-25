@@ -58,6 +58,28 @@ Self-hosted server (Docker / Linux / macOS / Unraid)
 
 ---
 
+## Energy Estimates
+
+The dashboard estimates the data center electricity behind your usage, and compares it with everyday uses such as days of electricity for a US home or miles in an electric car. Providers do not publish energy per token, so treat the result as an order of magnitude and read the range along with the central value.
+
+Each estimate multiplies token counts by a factor in Wh per 1,000,000 tokens:
+
+| Token type | Low | Central | High |
+|---|---|---|---|
+| Fresh input | 60 | 390 | 390 |
+| Cache write | 60 | 490 | 490 |
+| Cache read | 8 | 8 | 39 |
+| Output, including reasoning | 600 | 1,950 | 1,950 |
+
+- **Central and high values** come from [Simon Couch's estimate for Claude Code](https://simonpcouch.com/blog/2026-01-20-cc-impact/), which splits [Epoch AI's estimate for GPT-4o](https://epoch.ai/gradient-updates/how-much-energy-does-chatgpt-use) by token type with API price ratios.
+- **Cache reads** use a separate central value, because they are most of the tokens in agent sessions and the usual 10% of fresh input is a price ratio, not a measurement. The value of 8 is derived from [GPU measurements of cached context](https://arxiv.org/abs/2612.20495), scaled to replies of about 860 tokens and multiplied by 1.71 for host machines, idle capacity, and cooling. That multiplier is the ratio of total to accelerator energy in [Google's Gemini study](https://arxiv.org/abs/2508.15734).
+- **Low values** use Epoch AI's typical query for output, and a rough extrapolation from [measurements of open models in coding agents](https://arxiv.org/abs/2605.27787) for input.
+- **Model size** is guessed from the name. Medium models (Sonnet, Terra) count as 0.5 of a large model, and small ones (Haiku, Luna, mini, nano, flash, lite) as 0.2. Those scales are assumptions. All other models count as large, whichever provider serves them.
+
+Model training, hardware manufacturing, networks, and your own devices are not included. You can edit every factor under **Settings → Energy factors**, and changes apply to your full history immediately.
+
+---
+
 ## Deploying the Server
 
 GitHub Actions publishes multi-arch container images (`linux/amd64` and `linux/arm64`) to GitHub Container Registry:

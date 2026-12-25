@@ -4,6 +4,7 @@ import { useApp } from '../context'
 import { useAsync, usePersistentState } from '../hooks'
 import { fmtCompact, fmtDate, fmtInt, fmtRelative, fmtUSD } from '../format'
 import type { ModelRateView, PricingResponse } from '../types'
+import EnergySettingsCard from '../components/EnergySettingsCard'
 import { Badge, Card, Empty, ErrorBox, HarnessBadge, Icon, Modal, Spinner, Tabs, colorFor } from '../components/ui'
 
 type PricingTab = 'observed' | 'overrides' | 'catalog'
@@ -400,6 +401,8 @@ export default function SettingsPage() {
           <Icon name="key" size={14} /> Admin token{getAdminToken() ? ' ✓' : ''}
         </button>
       </div>
+
+      <EnergySettingsCard refreshKey={refreshKey} onSaved={refresh} onToast={toast} errorMessage={adminErrorMessage} />
 
       {pricing.error && <ErrorBox error={pricing.error} onRetry={pricing.reload} />}
 

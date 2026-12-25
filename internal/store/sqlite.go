@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lancewilhelm/ai-ledger/internal/energy"
 	"github.com/lancewilhelm/ai-ledger/internal/protocol"
 	_ "modernc.org/sqlite"
 )
@@ -1164,9 +1165,10 @@ type breakdownAcc struct {
 	output     int64
 	reasoning  int64
 	cost       float64
+	energy     protocol.EnergyEstimate
 }
 
-func addBreakdownRow(m map[string]*breakdownAcc, key, label, sessionID string, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT int64, cost float64) {
+func addBreakdownRow(m map[string]*breakdownAcc, key, label, sessionID string, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT int64, cost float64, wh protocol.EnergyEstimate) {
 	a := m[key]
 	if a == nil {
 		a = &breakdownAcc{
@@ -1187,6 +1189,7 @@ func addBreakdownRow(m map[string]*breakdownAcc, key, label, sessionID string, a
 	a.output += outT
 	a.reasoning += reasonT
 	a.cost += cost
+	a.energy.Add(wh)
 }
 
 func finalizeBreakdown(m map[string]*breakdownAcc, limit int) []protocol.BreakdownRow {
@@ -1210,6 +1213,7 @@ func finalizeBreakdown(m map[string]*breakdownAcc, limit int) []protocol.Breakdo
 			TotalTokens:        a.input + a.cached + a.cw5 + a.cw1 + a.output,
 			CacheHitRate:       calcCacheHitRate(a.input, a.cached, a.cw5, a.cw1),
 			EstimatedCostUSD:   a.cost,
+			EnergyEstimate:     a.energy,
 		}
 		totalCost += r.EstimatedCostUSD
 		out = append(out, r)
@@ -1237,6 +1241,11 @@ func finalizeBreakdown(m map[string]*breakdownAcc, limit int) []protocol.Breakdo
 }
 
 func (s *SQLiteStore) GetOverview(ctx context.Context, f QueryFilter) (*protocol.OverviewResponse, error) {
+	factors, _, err := s.GetEnergySettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	var (
 		usageTable string
 		callExpr   string
@@ -1312,12 +1321,14 @@ func (s *SQLiteStore) GetOverview(ctx context.Context, f QueryFilter) (*protocol
 		agg.OutputTokens += outT
 		agg.ReasoningTokens += reasonT
 		agg.EstimatedCostUSD += cost
+		wh := energy.Estimate(factors, model, energy.Tokens{Input: inT, CacheWrite: cw5T + cw1T, CachedInput: cachedT, Output: outT})
+		agg.EnergyEstimate.Add(wh)
 
-		addBreakdownRow(harnessMap, harness, harness, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost)
-		addBreakdownRow(modelMap, model, model, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost)
-		addBreakdownRow(deviceMap, devID, devName, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost)
-		addBreakdownRow(projectMap, project, project, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost)
-		addBreakdownRow(effortMap, effort, effort, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost)
+		addBreakdownRow(harnessMap, harness, harness, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost, wh)
+		addBreakdownRow(modelMap, model, model, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost, wh)
+		addBreakdownRow(deviceMap, devID, devName, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost, wh)
+		addBreakdownRow(projectMap, project, project, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost, wh)
+		addBreakdownRow(effortMap, effort, effort, sessID, apiCalls, inT, cachedT, cw5T, cw1T, outT, reasonT, cost, wh)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1356,7 +1367,7 @@ func (s *SQLiteStore) GetOverview(ctx context.Context, f QueryFilter) (*protocol
 		agg.MessageCount += msgCnt
 		agg.ToolCallCount += toolCnt
 		agg.ReportedCostUSD += reportedOrEstCost
-		addBreakdownRow(harnessMap, harness, harness, sessID, 0, 0, 0, 0, 0, 0, 0, 0)
+		addBreakdownRow(harnessMap, harness, harness, sessID, 0, 0, 0, 0, 0, 0, 0, 0, protocol.EnergyEstimate{})
 	}
 	if err := sRows.Err(); err != nil {
 		return nil, err
@@ -1426,7 +1437,7 @@ func (s *SQLiteStore) GetBreakdown(ctx context.Context, f QueryFilter, by string
 	if isHourAlignedFilter(f) {
 		whereU, argsU := buildHourlyWhere(f)
 		records = fmt.Sprintf(`
-			SELECT %s AS k, %s AS lbl, u.session_id, u.api_call_count AS api_calls,
+			SELECT %s AS k, %s AS lbl, u.model AS model, u.session_id, u.api_call_count AS api_calls,
 			       u.input_tokens, u.cached_input_tokens, u.cache_write_5m_tokens,
 			       u.cache_write_1h_tokens, u.output_tokens, u.reasoning_tokens, u.estimated_cost_usd
 			FROM session_usage_hourly u
@@ -1439,7 +1450,7 @@ func (s *SQLiteStore) GetBreakdown(ctx context.Context, f QueryFilter, by string
 	} else {
 		whereU, argsU := buildUsageWhere(f)
 		records = fmt.Sprintf(`
-			SELECT %s AS k, %s AS lbl, u.session_id, CASE WHEN u.harness = '%s' THEN 0 ELSE 1 END AS api_calls,
+			SELECT %s AS k, %s AS lbl, u.model AS model, u.session_id, CASE WHEN u.harness = '%s' THEN 0 ELSE 1 END AS api_calls,
 			       u.input_tokens, u.cached_input_tokens, u.cache_write_5m_tokens,
 			       u.cache_write_1h_tokens, u.output_tokens, u.reasoning_tokens, u.estimated_cost_usd
 			FROM usage_events u
@@ -1457,7 +1468,7 @@ func (s *SQLiteStore) GetBreakdown(ctx context.Context, f QueryFilter, by string
 		whereS, argsS := buildSessionWhere(f)
 		records += `
 			UNION ALL
-			SELECT s.harness, s.harness, s.id, 0, 0, 0, 0, 0, 0, 0, 0
+			SELECT s.harness, s.harness, '', s.id, 0, 0, 0, 0, 0, 0, 0, 0
 			FROM sessions s
 			JOIN devices d ON d.id = s.device_id
 		` + whereS
@@ -1480,6 +1491,19 @@ func (s *SQLiteStore) GetBreakdown(ctx context.Context, f QueryFilter, by string
 		ORDER BY est_cost DESC, (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(cached_input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC
 	`
 
+	byKey, err := s.energyByKeys(ctx, `
+		SELECT k, '', model,
+			COALESCE(SUM(input_tokens), 0),
+			COALESCE(SUM(cache_write_5m_tokens + cache_write_1h_tokens), 0),
+			COALESCE(SUM(cached_input_tokens), 0),
+			COALESCE(SUM(output_tokens), 0)
+		FROM (`+records+`)
+		GROUP BY k, model
+	`, args)
+	if err != nil {
+		return nil, err
+	}
+
 	rows, err := s.reader().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -1499,6 +1523,7 @@ func (s *SQLiteStore) GetBreakdown(ctx context.Context, f QueryFilter, by string
 		}
 		r.TotalTokens = r.InputTokens + r.CachedInputTokens + r.CacheWrite5mTokens + r.CacheWrite1hTokens + r.OutputTokens
 		r.CacheHitRate = calcCacheHitRate(r.InputTokens, r.CachedInputTokens, r.CacheWrite5mTokens, r.CacheWrite1hTokens)
+		r.EnergyEstimate = byKey[energyKey{r.Key, ""}]
 		totalCost += r.EstimatedCostUSD
 		out = append(out, r)
 	}
@@ -1593,6 +1618,22 @@ func (s *SQLiteStore) GetTimeseries(ctx context.Context, f QueryFilter, bucket, 
 		ORDER BY b ASC, g ASC
 	`, bucketExpr, groupExpr, callExpr, tableName, whereU)
 
+	byKey, err := s.energyByKeys(ctx, fmt.Sprintf(`
+		SELECT %s AS b, %s AS g, u.model,
+			COALESCE(SUM(u.input_tokens), 0),
+			COALESCE(SUM(u.cache_write_5m_tokens + u.cache_write_1h_tokens), 0),
+			COALESCE(SUM(u.cached_input_tokens), 0),
+			COALESCE(SUM(u.output_tokens), 0)
+		FROM %s u
+		JOIN sessions s ON s.id = u.session_id
+		JOIN devices d ON d.id = u.device_id
+		%s
+		GROUP BY b, g, u.model
+	`, bucketExpr, groupExpr, tableName, whereU), argsU)
+	if err != nil {
+		return nil, err
+	}
+
 	rows, err := s.reader().QueryContext(ctx, q, argsU...)
 	if err != nil {
 		return nil, err
@@ -1610,6 +1651,7 @@ func (s *SQLiteStore) GetTimeseries(ctx context.Context, f QueryFilter, bucket, 
 			return nil, err
 		}
 		p.TotalTokens = p.InputTokens + p.CachedInputTokens + p.CacheWrite5mTokens + p.CacheWrite1hTokens + p.OutputTokens
+		p.EnergyEstimate = byKey[energyKey{p.Bucket, p.Group}]
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -2067,6 +2109,73 @@ func latestTime(a, b *time.Time) *time.Time {
 		return b
 	}
 	return a
+}
+
+// --- Energy Estimates ---
+
+// GetEnergySettings returns the saved factors, or the defaults and false when none are saved.
+func (s *SQLiteStore) GetEnergySettings(ctx context.Context) (protocol.EnergySettings, bool, error) {
+	var raw string
+	err := s.reader().QueryRowContext(ctx, `SELECT settings_json FROM energy_settings WHERE id = 1`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return energy.DefaultSettings(), false, nil
+	}
+	if err != nil {
+		return protocol.EnergySettings{}, false, err
+	}
+	var settings protocol.EnergySettings
+	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
+		return protocol.EnergySettings{}, false, fmt.Errorf("decode energy settings: %w", err)
+	}
+	return settings, true, nil
+}
+
+func (s *SQLiteStore) SaveEnergySettings(ctx context.Context, settings protocol.EnergySettings) error {
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO energy_settings (id, settings_json, updated_at) VALUES (1, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET settings_json = excluded.settings_json, updated_at = excluded.updated_at
+	`, string(raw), formatTime(time.Now().UTC()))
+	return err
+}
+
+func (s *SQLiteStore) ResetEnergySettings(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM energy_settings`)
+	return err
+}
+
+type energyKey struct{ a, b string }
+
+// energyByKeys sums the energy of each key pair. The query must return two key columns, the
+// model, and then the input, cache write, cached input, and output tokens. Energy depends on
+// the model, so it needs a finer grouping than the queries that count distinct sessions.
+func (s *SQLiteStore) energyByKeys(ctx context.Context, query string, args []any) (map[energyKey]protocol.EnergyEstimate, error) {
+	factors, _, err := s.GetEnergySettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.reader().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[energyKey]protocol.EnergyEstimate)
+	for rows.Next() {
+		var k energyKey
+		var model string
+		var t energy.Tokens
+		if err := rows.Scan(&k.a, &k.b, &model, &t.Input, &t.CacheWrite, &t.CachedInput, &t.Output); err != nil {
+			return nil, err
+		}
+		sum := out[k]
+		sum.Add(energy.Estimate(factors, model, t))
+		out[k] = sum
+	}
+	return out, rows.Err()
 }
 
 // --- Pricing Overrides & Cost Recalculation ---
