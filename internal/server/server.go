@@ -188,6 +188,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/files", s.handleListFiles)
 	s.mux.HandleFunc("GET /api/filters", s.handleFilters)
 	s.mux.HandleFunc("GET /api/pricing", s.handleGetPricing)
+	s.mux.HandleFunc("GET /api/energy", s.handleGetEnergy)
 	s.mux.HandleFunc("GET /api/events", s.handleEvents)
 	s.mux.HandleFunc("GET /api/export/training", s.handleExportTraining)
 
@@ -198,6 +199,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/admin/pricing/overrides", s.withAdminAuth(s.handleAdminUpsertPricingOverride))
 	s.mux.HandleFunc("DELETE /api/admin/pricing/overrides", s.withAdminAuth(s.handleAdminDeletePricingOverride))
 	s.mux.HandleFunc("POST /api/admin/pricing/recalculate", s.withAdminAuth(s.handleAdminRecalculatePricing))
+	s.mux.HandleFunc("PUT /api/admin/energy", s.withAdminAuth(s.handleAdminSaveEnergy))
+	s.mux.HandleFunc("DELETE /api/admin/energy", s.withAdminAuth(s.handleAdminResetEnergy))
 
 	// Embedded Web Dashboard (SPA fallback)
 	if s.cfg.WebFS != nil {

@@ -3,6 +3,7 @@ import { api, filterParams, tzOffsetMinutes } from '../api'
 import { useApp } from '../context'
 import { useAsync, usePersistentBool, usePersistentState } from '../hooks'
 import { fmtCompact, fmtInt, fmtPct, fmtUSD } from '../format'
+import { equivalents, fmtEnergy, fmtEnergyRange } from '../energy'
 import type { WrappedResponse } from '../types'
 import { Card, Empty, ErrorBox, Icon, Spinner } from '../components/ui'
 import WrappedShareCard from '../components/WrappedShareCard'
@@ -28,6 +29,14 @@ function buildMarkdownRecap(data: WrappedResponse, showCost: boolean, handle: st
     `- **Peak Concurrency:** ${data.peak.agents || 1}× agents${data.peak.day ? ` (${data.peak.day} at ${fmtMinuteClock(data.peak.minute)})` : ''} · avg daily peak ${data.avg_daily_peak}×`,
     `- **Cadence:** ${data.active_days}/${data.window_days} active days · ${data.longest_streak}d longest streak${data.cache_share != null ? ` · ${fmtPct(data.cache_share)} cache hit` : ''}`,
   )
+
+  if (data.energy.energy_wh > 0) {
+    const like = equivalents(data.energy.energy_wh)
+      .slice(0, 2)
+      .map((e) => `${e.value} ${e.label}`)
+      .join(' or ')
+    lines.push(`- **Estimated Energy:** ~${fmtEnergy(data.energy.energy_wh)} (${fmtEnergyRange(data.energy)})${like ? ` · about ${like}` : ''}`)
+  }
 
   if (data.turns) {
     lines.push(`- **Turns:** ${fmtInt(data.turns.n)} turns · median ${fmtSec(data.turns.median_s)} · p90 ${fmtSec(data.turns.p90_s)} · ${data.turns.total_hours}h total`)

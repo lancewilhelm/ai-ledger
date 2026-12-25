@@ -155,7 +155,35 @@ export interface ArchiveSummary {
   last_updated_at?: string
 }
 
-export interface UsageAggregate {
+/** Estimated data center electricity, in watt-hours. */
+export interface EnergyEstimate {
+  energy_wh: number
+  energy_low_wh: number
+  energy_high_wh: number
+}
+
+export interface EnergyFactors {
+  input_per_m: number
+  cache_write_per_m: number
+  cached_input_per_m: number
+  output_per_m: number
+}
+
+export interface EnergySettings {
+  low: EnergyFactors
+  central: EnergyFactors
+  high: EnergyFactors
+  medium_scale: number
+  small_scale: number
+}
+
+export interface EnergySettingsResponse {
+  settings: EnergySettings
+  defaults: EnergySettings
+  customized: boolean
+}
+
+export interface UsageAggregate extends EnergyEstimate {
   session_count: number
   message_count: number
   tool_call_count: number
@@ -172,7 +200,7 @@ export interface UsageAggregate {
   reported_cost_usd: number
 }
 
-export interface BreakdownRow {
+export interface BreakdownRow extends EnergyEstimate {
   key: string
   label: string
   session_count: number
@@ -199,7 +227,7 @@ export interface OverviewResponse {
   by_effort?: BreakdownRow[] | null
 }
 
-export interface TimeseriesPoint {
+export interface TimeseriesPoint extends EnergyEstimate {
   bucket: string
   group?: string
   api_call_count: number
@@ -386,6 +414,7 @@ export interface WrappedResponse {
     total: number
   }
   cost: number
+  energy: EnergyEstimate
   cache_share?: number
   sub_share?: number
   hours: number[]

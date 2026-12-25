@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import { colorFor } from '../colors'
+import { equivalents, fmtEnergy, fmtEnergyRange, homeShare } from '../energy'
 import { fmtCompact, fmtInt, fmtPct, fmtUSD } from '../format'
 import { usePersistentBool, usePersistentState } from '../hooks'
 import type { WrappedResponse } from '../types'
 import { Card, Icon, Segmented } from './ui'
 
-export type ShareLayout = 'bento' | 'joyplot' | 'models' | 'rhythm'
+export type ShareLayout = 'bento' | 'joyplot' | 'models' | 'rhythm' | 'energy'
 export type ShareFormat = 'wide' | 'square' | 'story'
 export type ShareTheme = 'sage' | 'midnight' | 'paper'
 
-const SHARE_LAYOUTS: readonly ShareLayout[] = ['bento', 'joyplot', 'models', 'rhythm']
+const SHARE_LAYOUTS: readonly ShareLayout[] = ['bento', 'joyplot', 'models', 'rhythm', 'energy']
 const SHARE_FORMATS: readonly ShareFormat[] = ['wide', 'square', 'story']
 const SHARE_THEMES: readonly ShareTheme[] = ['sage', 'midnight', 'paper']
 
@@ -519,6 +520,21 @@ function drawShareCanvas(
       drawBox(pad, mainY + mH + gap, bodyW, bH)
       drawHarnessAndTools(ctx, data, pad + 18, mainY + mH + gap + 16, bodyW - 36, bH - 32, pal, true)
     }
+  } else if (layout === 'energy') {
+    const topH = isStory ? 112 : 108
+    const wh = data.energy.energy_wh
+    const tiles = [
+      { l: 'Estimated Energy', v: `~${fmtEnergy(wh)}`, s: fmtEnergyRange(data.energy) },
+      { l: 'Vs. a US Home', v: fmtPct(homeShare(wh, data.window_days), 0), s: `of its electricity over ${data.window_days}d` },
+      { l: 'Total Tokens', v: fmtCompact(data.tokens.total), s: `${cacheText} cache hit rate` },
+    ].slice(0, isStory ? 2 : 3)
+    const tw = (bodyW - gap * (tiles.length - 1)) / tiles.length
+    tiles.forEach((t, i) => drawMetricTile(pad + i * (tw + gap), bodyTop, tw, topH, t.l, t.v, t.s, i === 0))
+
+    const listY = bodyTop + topH + gap
+    const listH = bodyH - topH - gap
+    drawBox(pad, listY, bodyW, listH)
+    drawEquivalents(ctx, wh, pad + 22, listY + 18, bodyW - 44, listH - 36, pal)
   } else {
     // rhythm layout
     const topH = isStory ? 112 : 108
@@ -561,6 +577,33 @@ function drawShareCanvas(
   ctx.fillText(isStory ? 'AI Ledger · 100% local' : 'Generated locally by AI Ledger · 100% private', pad, h - pad + 10)
   ctx.textAlign = 'right'
   ctx.fillText(`All-time: ${fmtCompact(data.all_time.tokens)} tokens`, w - pad, h - pad + 10)
+}
+
+function drawEquivalents(ctx: CanvasRenderingContext2D, wh: number, x: number, y: number, w: number, h: number, pal: Palette) {
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'top'
+  ctx.fillStyle = pal.text
+  ctx.font = `700 16.5px ${SANS}`
+  ctx.fillText('Roughly the Same Energy As', x, y)
+
+  const items = equivalents(wh)
+  const top = y + 36
+  const rowH = (h - 36) / Math.max(items.length, 1)
+  const valueSize = Math.min(32, rowH * 0.62)
+  ctx.font = `800 ${valueSize}px ${SANS}`
+  const valueW = Math.max(0, ...items.map((e) => ctx.measureText(e.value).width))
+  items.forEach((e, i) => {
+    const cy = top + (i + 0.5) * rowH
+    ctx.textBaseline = 'middle'
+    ctx.textAlign = 'right'
+    ctx.fillStyle = pal.accent
+    ctx.font = `800 ${valueSize}px ${SANS}`
+    ctx.fillText(e.value, x + valueW, cy)
+    ctx.textAlign = 'left'
+    ctx.fillStyle = pal.text2
+    ctx.font = `500 17px ${SANS}`
+    ctx.fillText(fitText(ctx, e.label, w - valueW - 16), x + valueW + 16, cy)
+  })
 }
 
 function drawModelList(
@@ -883,6 +926,7 @@ export default function WrappedShareCard({
             { value: 'joyplot', label: 'Joyplot' },
             { value: 'models', label: 'Models' },
             { value: 'rhythm', label: 'Rhythm' },
+            { value: 'energy', label: 'Energy' },
           ]}
         />
         <Segmented

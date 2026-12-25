@@ -21,8 +21,8 @@ func TestOpenSQLiteAppliesVersionedMigrations(t *testing.T) {
 		t.Fatalf("OpenSQLite fresh: %v", err)
 	}
 	res := s.MigrationResult()
-	if res.Applied != 6 || res.CurrentVersion != 6 {
-		t.Fatalf("expected 6 applied migrations at v6, got %+v", res)
+	if res.Applied != 7 || res.CurrentVersion != 7 {
+		t.Fatalf("expected 7 applied migrations at v7, got %+v", res)
 	}
 	if res.BackupPath != "" {
 		t.Fatalf("expected no backup on fresh db, got %q", res.BackupPath)
@@ -35,7 +35,7 @@ func TestOpenSQLiteAppliesVersionedMigrations(t *testing.T) {
 		t.Fatalf("OpenSQLite reopen: %v", err)
 	}
 	defer s2.Close()
-	if got := s2.MigrationResult(); got.Applied != 0 || got.CurrentVersion != 6 {
+	if got := s2.MigrationResult(); got.Applied != 0 || got.CurrentVersion != 7 {
 		t.Fatalf("expected 0 applied on reopen, got %+v", got)
 	}
 }
@@ -77,26 +77,31 @@ func TestMigrateUpgradesExistingDBWithBackupAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read v6 migration: %v", err)
 	}
+	v7SQL, err := embeddedMigrationsFS.ReadFile("migrations/0007_energy_settings.sql")
+	if err != nil {
+		t.Fatalf("read v7 migration: %v", err)
+	}
 
-	// Simulate adding a v7 migration.
-	v7FS := fstest.MapFS{
+	// Simulate adding a v8 migration.
+	v8FS := fstest.MapFS{
 		"0001_initial_schema.sql":      &fstest.MapFile{Data: v1SQL},
 		"0002_pricing_overrides.sql":   &fstest.MapFile{Data: v2SQL},
 		"0003_limits_and_timing.sql":   &fstest.MapFile{Data: v3SQL},
 		"0004_analytics_indexes.sql":   &fstest.MapFile{Data: v4SQL},
 		"0005_rollups_and_storage.sql": &fstest.MapFile{Data: v5SQL},
 		"0006_fix_session_turns.sql":   &fstest.MapFile{Data: v6SQL},
-		"0007_add_device_notes.sql": &fstest.MapFile{
+		"0007_energy_settings.sql":     &fstest.MapFile{Data: v7SQL},
+		"0008_add_device_notes.sql": &fstest.MapFile{
 			Data: []byte(`ALTER TABLE devices ADD COLUMN notes TEXT NOT NULL DEFAULT '';`),
 		},
 	}
 
-	res, err := runMigrations(context.Background(), s.db, dbPath, v7FS)
+	res, err := runMigrations(context.Background(), s.db, dbPath, v8FS)
 	if err != nil {
-		t.Fatalf("runMigrations v7: %v", err)
+		t.Fatalf("runMigrations v8: %v", err)
 	}
-	if res.Applied != 1 || res.CurrentVersion != 7 {
-		t.Fatalf("expected 1 applied at v7, got %+v", res)
+	if res.Applied != 1 || res.CurrentVersion != 8 {
+		t.Fatalf("expected 1 applied at v8, got %+v", res)
 	}
 	if res.BackupPath == "" {
 		t.Fatalf("expected pre-migration backup file on upgrade")
@@ -114,21 +119,22 @@ func TestMigrateUpgradesExistingDBWithBackupAndRollback(t *testing.T) {
 		t.Fatalf("unexpected row after migration: name=%q notes=%q", name, notes)
 	}
 
-	// Simulate a broken v8 migration and confirm it rolls back cleanly without advancing version.
-	v8BrokenFS := fstest.MapFS{
-		"0001_initial_schema.sql":      v7FS["0001_initial_schema.sql"],
-		"0002_pricing_overrides.sql":   v7FS["0002_pricing_overrides.sql"],
-		"0003_limits_and_timing.sql":   v7FS["0003_limits_and_timing.sql"],
-		"0004_analytics_indexes.sql":   v7FS["0004_analytics_indexes.sql"],
-		"0005_rollups_and_storage.sql": v7FS["0005_rollups_and_storage.sql"],
-		"0006_fix_session_turns.sql":   v7FS["0006_fix_session_turns.sql"],
-		"0007_add_device_notes.sql":    v7FS["0007_add_device_notes.sql"],
-		"0008_broken.sql": &fstest.MapFile{
+	// Simulate a broken v9 migration and confirm it rolls back cleanly without advancing version.
+	v9BrokenFS := fstest.MapFS{
+		"0001_initial_schema.sql":      v8FS["0001_initial_schema.sql"],
+		"0002_pricing_overrides.sql":   v8FS["0002_pricing_overrides.sql"],
+		"0003_limits_and_timing.sql":   v8FS["0003_limits_and_timing.sql"],
+		"0004_analytics_indexes.sql":   v8FS["0004_analytics_indexes.sql"],
+		"0005_rollups_and_storage.sql": v8FS["0005_rollups_and_storage.sql"],
+		"0006_fix_session_turns.sql":   v8FS["0006_fix_session_turns.sql"],
+		"0007_energy_settings.sql":     v8FS["0007_energy_settings.sql"],
+		"0008_add_device_notes.sql":    v8FS["0008_add_device_notes.sql"],
+		"0009_broken.sql": &fstest.MapFile{
 			Data: []byte(`CREATE TABLE temp_ok (id TEXT); SELECT * FROM nonexistent_table;`),
 		},
 	}
-	if _, err := runMigrations(context.Background(), s.db, dbPath, v8BrokenFS); err == nil {
-		t.Fatalf("expected broken v8 migration to fail")
+	if _, err := runMigrations(context.Background(), s.db, dbPath, v9BrokenFS); err == nil {
+		t.Fatalf("expected broken v9 migration to fail")
 	}
 	exists, err := sqliteTableExists(context.Background(), s.db, "temp_ok")
 	if err != nil {
@@ -160,8 +166,8 @@ func TestMigrateBootstrapsPreVersionedDB(t *testing.T) {
 	}
 	defer s2.Close()
 
-	if got := s2.MigrationResult(); got.Applied != 6 || got.CurrentVersion != 6 {
-		t.Fatalf("expected v6 bootstrap, got %+v", got)
+	if got := s2.MigrationResult(); got.Applied != 7 || got.CurrentVersion != 7 {
+		t.Fatalf("expected v7 bootstrap, got %+v", got)
 	}
 	devs, err := s2.ListDevices(context.Background())
 	if err != nil || len(devs) != 1 || devs[0].Name != "legacy-box" {
@@ -225,15 +231,15 @@ func TestMigrationV5BackfillsRollupsAndLegacyRateLimits(t *testing.T) {
 	}
 	rawDB.Close()
 
-	// Opening via OpenSQLite should apply v5 and v6 and backfill all rollup tables + legacy rate limits.
+	// Opening via OpenSQLite should apply v5 to v7 and backfill all rollup tables + legacy rate limits.
 	st, err := OpenSQLite(dbPath)
 	if err != nil {
-		t.Fatalf("OpenSQLite upgrade to v6: %v", err)
+		t.Fatalf("OpenSQLite upgrade to v7: %v", err)
 	}
 	defer st.Close()
 
-	if got := st.MigrationResult(); got.Applied != 2 || got.CurrentVersion != 6 {
-		t.Fatalf("expected v5+v6 applied, got %+v", got)
+	if got := st.MigrationResult(); got.Applied != 3 || got.CurrentVersion != 7 {
+		t.Fatalf("expected v5 to v7 applied, got %+v", got)
 	}
 
 	// Verify raw_usage_json moved to usage_event_raw and still readable via GetSessionDetail.

@@ -134,6 +134,11 @@ type Store interface {
 	ListObservedModels(ctx context.Context) ([]protocol.ObservedModelUsage, error)
 	RecalculateCosts(ctx context.Context, estimateFn func(harness, model, serviceTier string, input, cachedRead, cacheWrite5m, cacheWrite1h, output int64, currentCost float64) (float64, bool)) (updatedEvents int64, updatedSessions int64, err error)
 
+	// Energy estimation factors. GetEnergySettings returns the defaults, and false, until some are saved.
+	GetEnergySettings(ctx context.Context) (settings protocol.EnergySettings, customized bool, err error)
+	SaveEnergySettings(ctx context.Context, settings protocol.EnergySettings) error
+	ResetEnergySettings(ctx context.Context) error
+
 	// Wrapped & Limit Analytics Queries
 	ListUsageEventsForAnalytics(ctx context.Context, f QueryFilter) ([]AnalyticsUsageRow, error)
 	GetLatestUsageTimestamp(ctx context.Context, f QueryFilter) (*time.Time, error)

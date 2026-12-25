@@ -1,10 +1,11 @@
 import { useMemo } from 'react'
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis, type TooltipProps } from 'recharts'
+import { fmtEnergy } from '../energy'
 import { fmtCompact, fmtInt, fmtUSD } from '../format'
 import type { TimeseriesPoint } from '../types'
 import { assignSeriesColors, colorFor, type ColorMode } from './ui'
 
-export type Metric = 'tokens' | 'cost' | 'calls'
+export type Metric = 'tokens' | 'cost' | 'energy' | 'calls'
 export type Bucket = 'hour' | 'day' | 'week'
 export type GroupBy = 'none' | 'harness' | 'model' | 'device' | 'project'
 export type ChartType = 'bar' | 'line'
@@ -22,7 +23,7 @@ const TOKEN_SERIES = [
 ] as const
 
 function value(p: TimeseriesPoint, m: Metric): number {
-  return m === 'tokens' ? p.total_tokens : m === 'cost' ? p.estimated_cost_usd : p.api_call_count
+  return m === 'tokens' ? p.total_tokens : m === 'cost' ? p.estimated_cost_usd : m === 'energy' ? p.energy_wh : p.api_call_count
 }
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
@@ -77,7 +78,7 @@ function fmtBucket(b: string, bucket: Bucket): { label: string; title: string } 
 }
 
 function fmtVal(v: number, m: Metric): string {
-  return m === 'cost' ? fmtUSD(v) : m === 'tokens' ? fmtCompact(v) : fmtInt(v)
+  return m === 'cost' ? fmtUSD(v) : m === 'energy' ? fmtEnergy(v) : m === 'tokens' ? fmtCompact(v) : fmtInt(v)
 }
 
 function fmtAxisCompact(v: number): string {
@@ -160,7 +161,7 @@ export default function TimeseriesChart({ points, metric, bucket, groupBy, chart
         const r = ensure(p.bucket)
         r.value = ((r.value as number) || 0) + value(p, metric)
       }
-      return { rows: [...byBucket.values()], series: [{ key: 'value', label: metric === 'cost' ? 'Cost' : 'API calls', color: 'var(--accent)' }] }
+      return { rows: [...byBucket.values()], series: [{ key: 'value', label: metric === 'cost' ? 'Cost' : metric === 'energy' ? 'Energy' : 'API calls', color: 'var(--accent)' }] }
     }
 
     // Grouped: keep the top N groups, fold the rest into "Other".
@@ -228,9 +229,9 @@ export default function TimeseriesChart({ points, metric, bucket, groupBy, chart
       <YAxis
         tickLine={false}
         axisLine={false}
-        width={60}
-        allowDecimals={metric === 'cost'}
-        tickFormatter={(v: number) => metric === 'cost' ? `$${Math.abs(v) < 10000 ? costTickFormat.format(v) : fmtAxisCompact(v)}` : fmtAxisCompact(v)}
+        width={metric === 'energy' ? 68 : 60}
+        allowDecimals={metric === 'cost' || metric === 'energy'}
+        tickFormatter={(v: number) => metric === 'energy' ? fmtEnergy(v) : metric === 'cost' ? `$${Math.abs(v) < 10000 ? costTickFormat.format(v) : fmtAxisCompact(v)}` : fmtAxisCompact(v)}
         className="chart-axis"
         tick={{ fontSize: 11 }}
       />

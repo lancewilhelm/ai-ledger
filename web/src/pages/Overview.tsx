@@ -3,11 +3,13 @@ import { api, filterParams, rangeBounds, tzOffsetMinutes } from '../api'
 import { useApp } from '../context'
 import { useAsync, usePersistentState } from '../hooks'
 import { fmtBytes, fmtCompact, fmtDate, fmtInt, fmtPct, fmtRelative, fmtUSD } from '../format'
+import { fmtEnergy, fmtEnergyRange } from '../energy'
 import type { BreakdownRow, OverviewResponse, TimeseriesResponse, WrappedResponse } from '../types'
 import { Card, Empty, ErrorBox, Icon, Segmented, Spinner, Tabs, assignSeriesColors, colorFor, type ColorMode } from '../components/ui'
 import TimeseriesChart, { type Bucket, type ChartType, type GroupBy, type Metric } from '../components/TimeseriesChart'
 import ActivityHeatmap from '../components/ActivityHeatmap'
 import OverviewAnalytics, { ActivityHighlights } from '../components/OverviewAnalytics'
+import EnergyCard from '../components/EnergyCard'
 import Onboarding from '../components/Onboarding'
 
 function Kpi({ label, value, sub, children }: { label: string; value: string; sub?: React.ReactNode; children?: React.ReactNode }) {
@@ -60,8 +62,9 @@ const BREAK_TABS: { value: BreakKey; label: string; filter?: 'harness' | 'model'
 ]
 
 const BREAK_KEYS: readonly BreakKey[] = ['by_harness', 'by_model', 'by_device', 'by_project', 'by_effort']
-const SHARE_MODES = ['cost', 'tokens'] as const
-const METRICS: readonly Metric[] = ['tokens', 'cost', 'calls']
+const SHARE_MODES = ['cost', 'tokens', 'energy'] as const
+type ShareMode = (typeof SHARE_MODES)[number]
+const METRICS: readonly Metric[] = ['tokens', 'cost', 'energy', 'calls']
 const BUCKETS: readonly Bucket[] = ['hour', 'day', 'week']
 const CHART_TYPES: readonly ChartType[] = ['bar', 'line']
 const GROUP_BYS: readonly GroupBy[] = ['none', 'harness', 'model', 'device', 'project']
@@ -69,7 +72,7 @@ const GROUP_BYS: readonly GroupBy[] = ['none', 'harness', 'model', 'device', 'pr
 function Breakdown({ data }: { data: OverviewResponse }) {
   const { setFilter, filters } = useApp()
   const [tab, setTab] = usePersistentState<BreakKey>('ail-breakdown-tab', 'by_harness', BREAK_KEYS)
-  const [shareBy, setShareBy] = usePersistentState<'cost' | 'tokens'>('ail-breakdown-share', 'cost', SHARE_MODES)
+  const [shareBy, setShareBy] = usePersistentState<ShareMode>('ail-breakdown-share', 'cost', SHARE_MODES)
   const def = BREAK_TABS.find((t) => t.value === tab)!
   const rows: BreakdownRow[] = data[tab] ?? []
   const colorMode: ColorMode = tab === 'by_harness' ? 'harness' : tab === 'by_model' ? 'model' : 'category'
@@ -78,7 +81,10 @@ function Breakdown({ data }: { data: OverviewResponse }) {
     [rows, colorMode],
   )
   const totTok = rows.reduce((a, r) => a + r.total_tokens, 0) || 1
-  const max = Math.max(...rows.map((r) => (shareBy === 'cost' ? r.cost_share : r.total_tokens / totTok)), 0.0001)
+  const totEnergy = rows.reduce((a, r) => a + r.energy_wh, 0) || 1
+  const shareOf = (r: BreakdownRow) =>
+    shareBy === 'cost' ? r.cost_share : shareBy === 'energy' ? r.energy_wh / totEnergy : r.total_tokens / totTok
+  const max = Math.max(...rows.map(shareOf), 0.0001)
 
   return (
     <Card
@@ -92,6 +98,7 @@ function Breakdown({ data }: { data: OverviewResponse }) {
             options={[
               { value: 'cost', label: 'Share of cost' },
               { value: 'tokens', label: 'Share of tokens' },
+              { value: 'energy', label: 'Share of energy' },
             ]}
           />
         </>
@@ -114,12 +121,13 @@ function Breakdown({ data }: { data: OverviewResponse }) {
                 <th className="num">Cache hit</th>
                 <th className="num hide-sm">API calls</th>
                 <th className="num hide-sm">Sessions</th>
+                <th className="num hide-sm">Energy</th>
                 <th className="num">Cost</th>
               </tr>
             </thead>
             <tbody>
               {rows.map((r, i) => {
-                const share = shareBy === 'cost' ? r.cost_share : r.total_tokens / totTok
+                const share = shareOf(r)
                 const filterKey = def.filter
                 const active = filterKey ? filters[filterKey] === r.key : false
                 const colorKey = r.key || r.label
@@ -155,6 +163,7 @@ function Breakdown({ data }: { data: OverviewResponse }) {
                     <td className="num">{fmtPct(r.cache_hit_rate)}</td>
                     <td className="num hide-sm">{fmtInt(r.api_call_count)}</td>
                     <td className="num hide-sm">{fmtInt(r.session_count)}</td>
+                    <td className="num hide-sm" title={fmtEnergyRange(r)}>{fmtEnergy(r.energy_wh)}</td>
                     <td className="num strong">{fmtUSD(r.estimated_cost_usd)}</td>
                   </tr>
                 )
@@ -232,6 +241,7 @@ export default function OverviewPage() {
           value={fmtUSD(t.estimated_cost_usd, 2)}
           sub={t.reported_cost_usd > 0 ? <>Reported: <b>{fmtUSD(t.reported_cost_usd, 2)}</b></> : 'From token pricing'}
         />
+        <Kpi label="Estimated energy" value={fmtEnergy(t.energy_wh)} sub={`Range: ${fmtEnergyRange(t)}`} />
         <Kpi
           label="Sessions"
           value={fmtInt(t.session_count)}
@@ -258,6 +268,8 @@ export default function OverviewPage() {
         />
       </div>
 
+      <EnergyCard energy={t} onOpenSettings={() => navigate('settings')} />
+
       {wr.data && <ActivityHighlights data={wr.data} />}
 
       <ActivityHeatmap filters={filters} refreshKey={refreshKey} />
@@ -274,6 +286,7 @@ export default function OverviewPage() {
               options={[
                 { value: 'tokens', label: 'Tokens' },
                 { value: 'cost', label: 'Cost' },
+                { value: 'energy', label: 'Energy' },
                 { value: 'calls', label: 'API calls' },
               ]}
             />
