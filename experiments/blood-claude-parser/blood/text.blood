@@ -1,0 +1,223 @@
+/// Text, time and ID helpers that copy the Go behavior of `internal/parser/parser.go`.
+namespace claudeparse
+
+/// Unix seconds and nanoseconds. `ZERO_TIME` stands for Go's zero `time.Time`.
+@derive(Copy, Eq)
+pub struct Time { sec: i64, nano: i64 }
+
+pub const ZERO_TIME: Time = Time { sec: -62135596800, nano: 0 }
+
+pub fn Time.is_zero(t: Time) -> bool { t == ZERO_TIME }
+
+pub fn Time.after(a: Time, b: Time) -> bool {
+    a.sec > b.sec || (a.sec == b.sec && a.nano > b.nano)
+}
+
+/// Milliseconds from `b` to the later time `a`, or 0 outside the valid wait range.
+pub fn wait_ms(a: Time, b: Time) -> i64 {
+    let secs = a.sec - b.sec
+    if secs > 86400 { return 0 }
+    let ms = (secs * 1000000000 + a.nano - b.nano) / 1000000
+    if ms < 200 || ms > MAX_WAIT_MS { 0 } else { ms }
+}
+
+pub const MAX_WAIT_MS: i64 = 1800000
+
+/// Reads one to `max` digits at `at`, or fails when there are fewer than `min`.
+priv fn digits(b: [u8], mut at: u64, min: u64, max: u64) -> i64 fails { std.Malformed } {
+    let start = at
+    let v: i64 = 0
+    while at < b.len() && at - start < max && b[at] >= '0' && b[at] <= '9' {
+        v = v * 10 + (b[at] - '0').to_i64()
+        at += 1
+    }
+    if at - start < min { fail std.Malformed { at } }
+    v
+}
+
+priv fn expect(b: [u8], mut at: u64, want: u8) fails { std.Malformed } {
+    if at >= b.len() || b[at] != want { fail std.Malformed { at } }
+    at += 1
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = std.i64.div_floor(y, 400)
+    let yoe = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * shifted + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// RFC 3339 with a zone, or `YYYY-MM-DD hh:mm:ss` in UTC, as Go's `time.Parse` reads them.
+priv fn read_time(b: [u8]) -> Time fails { std.Malformed } {
+    let at: u64 = 0
+    let year = digits(b, mut at, 4, 4)?
+    expect(b, mut at, '-')?
+    let month = digits(b, mut at, 2, 2)?
+    expect(b, mut at, '-')?
+    let day = digits(b, mut at, 2, 2)?
+    let zoned = at < b.len() && b[at] == 'T'
+    expect(b, mut at, if zoned { 'T' } else { ' ' })?
+    let hour = digits(b, mut at, 1, 2)?
+    expect(b, mut at, ':')?
+    let minute = digits(b, mut at, 2, 2)?
+    expect(b, mut at, ':')?
+    let second = digits(b, mut at, 2, 2)?
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) || hour > 23 || minute > 59 || second > 59 {
+        fail std.Malformed { at }
+    }
+    let nano: i64 = 0
+    if at + 1 < b.len() && (b[at] == '.' || b[at] == ',') && b[at + 1] >= '0' && b[at + 1] <= '9' {
+        at += 1
+        let scale: i64 = 100000000
+        while at < b.len() && b[at] >= '0' && b[at] <= '9' {
+            nano += (b[at] - '0').to_i64() * scale
+            scale /= 10
+            at += 1
+        }
+    }
+    let offset: i64 = 0
+    if zoned {
+        if at < b.len() && b[at] == 'Z' {
+            at += 1
+        } else {
+            let west = at < b.len() && b[at] == '-'
+            expect(b, mut at, if west { '-' } else { '+' })?
+            let h = digits(b, mut at, 2, 2)?
+            expect(b, mut at, ':')?
+            let m = digits(b, mut at, 2, 2)?
+            if h > 24 || m > 60 { fail std.Malformed { at } }
+            offset = (h * 60 + m) * 60
+            if west { offset = -offset }
+        }
+    }
+    if at != b.len() { fail std.Malformed { at } }
+    Time { sec: days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset, nano }
+}
+
+pub fn parse_time(s: str) -> Time {
+    read_time(trim(s)) ?? ZERO_TIME
+}
+
+/// Byte length of the Unicode white space character at `at`, or 0. `std.text.trim` is ASCII only.
+priv fn space_len(b: [u8], at: u64) -> u64 {
+    let c = b[at]
+    if c < 128 { return if c == ' ' || (c >= 9 && c <= 13) { 1 } else { 0 } }
+    if c == 0xc2 && at + 1 < b.len() && (b[at + 1] == 0x85 || b[at + 1] == 0xa0) { return 2 }
+    if at + 2 >= b.len() || c < 0xe1 || c > 0xe3 { return 0 }
+    let d = b[at + 1]
+    let e = b[at + 2]
+    let general = c == 0xe2 && d == 0x80 && (e <= 0x8a || e == 0xa8 || e == 0xa9 || e == 0xaf)
+    let other = (c == 0xe1 && d == 0x9a && e == 0x80) || (c == 0xe2 && d == 0x81 && e == 0x9f) || (c == 0xe3 && d == 0x80 && e == 0x80)
+    if general || other { 3 } else { 0 }
+}
+
+/// `strings.TrimSpace` on bytes.
+pub fn trim(b: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = b.len()
+    while from < to {
+        let n = space_len(b, from)
+        if n == 0 { break }
+        from += n
+    }
+    while to > from {
+        let n: u64 = 1
+        while n < 3 && to - n > from && b[to - n] >= 0x80 && b[to - n] < 0xc0 { n += 1 }
+        if space_len(b[0..to], to - n) != n { break }
+        to -= n
+    }
+    b[from..to]
+}
+
+/// The offset just past the first `needle`, if there is one.
+pub fn after(b: [u8], needle: [u8]) -> Option<u64> {
+    let at = std.bytes.find(b, 0, b.len(), needle)
+    if at == b.len() { .None } else { .Some(at + needle.len()) }
+}
+
+/// The first line of a prompt without T3 wrappers. Go cuts long titles between bytes, so the
+/// result is not always valid UTF-8.
+pub fn title_of(text: str) -> Vec<u8> {
+    let s = trim(text)
+    if after(s, "<user_request>") is .Some(at) { s = s[at..] }
+    let close = std.bytes.find(s, 0, s.len(), "</user_request>")
+    s = s[0..close]
+    if after(s, "User message:\n") is .Some(at) { s = s[at..] }
+    s = trim(s)
+    s = trim(s[0..std.bytes.find_byte2(s, 0, s.len(), '\r', '\n')])
+    if s.len() <= 100 { return s.to_vec() }
+    let out = std.bytes.Bytes.with_capacity(102)
+    out.push_bytes(trim(s[0..99]))
+    out.push_str("…")
+    out.into_vec()
+}
+
+/// `filepath.Base`.
+priv fn base_name(b: [u8]) -> [u8] {
+    if b.len() == 0 { return "." }
+    let to = b.len()
+    while to > 0 && b[to - 1] == '/' { to -= 1 }
+    if to == 0 { return "/" }
+    let from = to
+    while from > 0 && b[from - 1] != '/' { from -= 1 }
+    b[from..to]
+}
+
+pub fn file_base(rel: str) -> str {
+    let name = std.text.from_utf8_lossy(base_name(rel))
+    if name.ends_with(".jsonl") { name[0..name.len() - 6].clone() } else { name }
+}
+
+/// The project from the working directory, or from the Claude folder that holds the file.
+pub fn project_name(cwd: str, rel: str) -> str {
+    let path = std.text.from_utf8_lossy(trim(cwd))
+    if path.is_empty() {
+        let dir = std.text.from_utf8_lossy(base_name(parent_dir(rel)))
+        return if dir == "." || dir == "subagents" { "" } else { dir }
+    }
+    path = path.replace("\\", "/")
+    let b: [u8] = path
+    if b[b.len() - 1] == '/' { b = b[0..b.len() - 1] }
+    if after(b, "/.t3/worktrees/") is .Some(at) {
+        let end = std.bytes.find_byte(b, at, b.len(), '/')
+        if end > at { return std.text.from_utf8_lossy(b[at..end]) }
+    }
+    if after(b, "/.t3/scratch/").is_some() { return "scratch" }
+    std.text.from_utf8_lossy(base_name(b))
+}
+
+priv fn parent_dir(rel: str) -> [u8] {
+    let b: [u8] = rel
+    let to = b.len()
+    while to > 0 && b[to - 1] != '/' { to -= 1 }
+    if to == 0 { "." } else { b[0..to] }
+}
+
+/// Builds the same IDs as Go's `stableID`: SHA-256 over NUL-terminated parts.
+pub struct IdHash { priv sha: std.crypto.Sha256 }
+
+pub fn IdHash.new(first: str) -> IdHash {
+    let h = IdHash { sha: std.crypto.Sha256.new() }
+    h.add(first)
+    h
+}
+
+pub fn IdHash.add(mut h: IdHash, part: str) {
+    h.sha.update(part)
+    h.sha.update([0u8])
+}
+
+pub fn IdHash.finish(mut h: IdHash, prefix: str) -> str {
+    let id = prefix.clone()
+    id.push("_")
+    std.enc.push_hex(mut id, h.sha.finish(), 12)
+    id
+}

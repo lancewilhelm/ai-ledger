@@ -1,0 +1,7 @@
+/// Offline Claude Code transcript parser: an experiment, not part of ai-ledger's build.
+Package {
+    name: "claudeparse"
+    entry: "claudeparse.main"
+    toolchain: "0.0.24"
+    caps: [.Env, .Fs, .Stdio]
+}

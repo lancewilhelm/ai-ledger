@@ -1,0 +1,236 @@
+/// Command line and output, matching `../go/main.go` byte for byte.
+namespace claudeparse
+
+priv struct ModelTotals {
+    calls: i64 = 0, input: i64 = 0, cached: i64 = 0, write_5m: i64 = 0, write_1h: i64 = 0, output: i64 = 0,
+    reasoning: i64 = 0, searches: i64 = 0, fetches: i64 = 0,
+}
+
+priv fn ModelTotals.add(mut t: ModelTotals, o: ModelTotals) {
+    t.calls += o.calls
+    t.input += o.input
+    t.cached += o.cached
+    t.write_5m += o.write_5m
+    t.write_1h += o.write_1h
+    t.output += o.output
+    t.reasoning += o.reasoning
+    t.searches += o.searches
+    t.fetches += o.fetches
+}
+
+/// Sessions, messages, tool calls, usage and limit events, then the text sizes in bytes.
+priv struct Counts { values: [u64; 10] = [0; 10] }
+
+priv const READ_SIZE: u64 = 262144
+priv const MAX_UNPACKED: u64 = 1099511627776
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 3 || (args[0] != "summary" && args[0] != "records") {
+        std.sys.Stdio.eprintln("usage: claudeparse summary|records ROOT LIST")
+        return 2
+    }
+    try {
+        run(args[0] == "records", args[1], args[2])?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("claudeparse: cannot read or write $path")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("claudeparse: the list is not UTF-8")
+            1
+        },
+        BadArchive { path } => {
+            std.sys.Stdio.eprintln("claudeparse: cannot decompress $path")
+            1
+        },
+    }
+}
+
+pub struct BadArchive { path: str }
+
+priv fn run(records: bool, root: str, list_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, BadArchive } {
+    let list = std.sys.Fs.read_text(list_path)?
+    let out = std.bytes.Bytes.with_capacity(READ_SIZE)
+    let total = Counts {}
+    let total_models: Map<str, ModelTotals> = Map.new()
+    let files: u64 = 0
+    for rel in list.split("\n") {
+        if rel.is_empty() { continue }
+        let s = Session.new(rel)
+        parse_file(std.path.join(root, rel), mut s)?
+        s.finish()
+        files += 1
+        if records { push_records(mut out, s) } else { push_summary(mut out, s, mut total, mut total_models) }
+        if out.len() >= 65536 {
+            std.sys.Stdio.write_out(out)?
+            out.clear()
+        }
+    }
+    if !records {
+        push_counts(mut out, "total\t$files", total)
+        push_models(mut out, "total-model", total_models)
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn parse_file(path: str, mut s: Session) needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    if std.text.ascii_lower_str(path).ends_with(".zst") {
+        let packed = std.sys.Fs.read(path)?
+        let data = std.compress.zstd.decompress(packed, MAX_UNPACKED) catch { _ => fail BadArchive { path: path.clone() } }
+        push_lines(mut s, data)
+        return
+    }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(READ_SIZE)
+    let scanned: u64 = 0
+    while std.sys.Fs.read_some(fd, mut buf)? > 0 {
+        let start: u64 = 0
+        while true {
+            let end = std.bytes.find_byte(buf, scanned, buf.len(), '\n')
+            if end == buf.len() { break }
+            s.push_line(buf.view_range(start, end))
+            start = end + 1
+            scanned = start
+        }
+        buf.consume(start)
+        scanned = buf.len()
+    }
+    if !buf.is_empty() { s.push_line(buf) }
+}
+
+priv fn push_lines(mut s: Session, data: [u8]) {
+    let start: u64 = 0
+    while start < data.len() {
+        let end = std.bytes.find_byte(data, start, data.len(), '\n')
+        s.push_line(data[start..end])
+        start = end + 1
+    }
+}
+
+priv fn push_summary(mut out: std.bytes.Bytes, s: Session, mut total: Counts, mut total_models: Map<str, ModelTotals>) {
+    let c = Counts {}
+    c.values[0] = if s.is_empty() { 0 } else { 1 }
+    c.values[1] = s.messages.len()
+    c.values[2] = s.tools.len()
+    c.values[3] = s.usage.len()
+    c.values[4] = if s.is_empty() { 0 } else { s.limits.len() }
+    for m in s.messages {
+        c.values[5] += m.text.len()
+        c.values[6] += m.thinking.len()
+        c.values[7] += m.content.len()
+    }
+    for t in s.tools {
+        c.values[8] += t.input.len()
+        c.values[9] += t.output.len()
+    }
+    let models: Map<str, ModelTotals> = Map.new()
+    for r in s.usage {
+        let u = r.usage
+        add_model(mut models, r.model, ModelTotals {
+            calls: 1, input: u.input, cached: u.cache_read, write_5m: u.write_5m, write_1h: u.write_1h,
+            output: u.output, reasoning: u.reasoning, searches: u.searches, fetches: u.fetches,
+        })
+    }
+    push_counts(mut out, "file\t${s.rel}", c)
+    push_models(mut out, "model", models)
+    for i in 0..10 { total.values[i] += c.values[i] }
+    models.for_each { name, t => add_model(mut total_models, name, t) }
+}
+
+priv fn add_model(mut models: Map<str, ModelTotals>, name: str, t: ModelTotals) {
+    let sum = models.lookup(name) ?? ModelTotals {}
+    sum.add(t)
+    models.insert(name.clone(), sum)
+}
+
+priv fn push_counts(mut out: std.bytes.Bytes, head: str, c: Counts) {
+    out.push_str(head)
+    for v in c.values {
+        out.push_byte('\t')
+        out.push_u64(v)
+    }
+    out.push_byte('\n')
+}
+
+priv fn push_models(mut out: std.bytes.Bytes, head: str, models: Map<str, ModelTotals>) {
+    let names = models.keys()
+    names.sort()
+    for name in names {
+        let t = models.lookup(name) ?? ModelTotals {}
+        out.push_str("$head\t$name")
+        for v in [t.calls, t.input, t.cached, t.write_5m, t.write_1h, t.output, t.reasoning, t.searches, t.fetches] {
+            out.push_byte('\t')
+            out.push_i64(v)
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn digest(b: [u8]) -> str {
+    "${b.len()}:${std.enc.hex_32(std.crypto.sha256(b))}"
+}
+
+priv fn stamp(t: Time) -> str {
+    if t.is_zero() { return "-" }
+    let nano = "${t.nano}"
+    "${t.sec}.${"000000000"[nano.len()..]}$nano"
+}
+
+priv fn stamp_opt(t: Option<Time>) -> str {
+    if t is .Some(v) { stamp(v) } else { "nil" }
+}
+
+/// Go keeps message times as pointers, which are nil for the zero time.
+priv fn stamp_ptr(t: Time) -> str {
+    if t.is_zero() { "nil" } else { stamp(t) }
+}
+
+priv fn push_records(mut out: std.bytes.Bytes, s: Session) {
+    out.push_str("file\t${s.rel}\n")
+    if s.is_empty() { return }
+    let sum = Usage {}
+    for r in s.usage {
+        sum.input += r.usage.input
+        sum.cache_read += r.usage.cache_read
+        sum.write_5m += r.usage.write_5m
+        sum.write_1h += r.usage.write_1h
+        sum.output += r.usage.output
+        sum.reasoning += r.usage.reasoning
+    }
+    let cost = if s.reported_cost is .Some(v) { hex64(v.to_bits()) } else { "nil" }
+    out.push_str("session\t${s.id}\t${s.native}\tdev\tclaude\tfile\t${s.cwd}\t${project_name(s.cwd, s.rel)}\t${s.branch}")
+    out.push_str("\t${digest(s.title())}\t${s.primary_model()}\t${s.sidechain}\t${s.originator}\t${stamp(s.started)}\t${stamp_ptr(s.ended)}")
+    out.push_str("\t${s.messages.len()}\t${s.tools.len()}\t${s.usage.len()}\t${sum.input}\t${sum.cache_read}\t${sum.write_5m}")
+    out.push_str("\t${sum.write_1h}\t${sum.output}\t${sum.reasoning}\t$cost\n")
+    for i in 0..s.messages.len() {
+        let m = s.messages[i]
+        let role = if m.assistant { "assistant" } else { "user" }
+        out.push_str("message\t${m.id}\t${s.id}\t$i\t${m.native}\t${m.parent}\t$role\t${m.model}\t${digest(m.text)}")
+        out.push_str("\t${digest(m.thinking)}\t${digest(m.content)}\t${m.stop}\t${stamp_ptr(m.at)}\t${m.duration_ms}\n")
+    }
+    for i in 0..s.tools.len() {
+        let t = s.tools[i]
+        out.push_str("tool\t${t.id}\t${s.id}\t${t.message}\t$i\t${t.call}\t${t.name}\t${digest(t.input)}")
+        out.push_str("\t${digest(t.output)}\t${t.status}\t${t.is_error}\t${stamp_ptr(t.at)}\n")
+    }
+    for r in s.usage {
+        let u = r.usage
+        out.push_str("usage\t${r.id}\t${s.id}\tdev\tclaude\t${r.model}\t${r.request}\t${stamp(r.at)}\t${u.input}\t${u.cache_read}")
+        out.push_str("\t${u.write_5m}\t${u.write_1h}\t${u.output}\t${u.reasoning}\t${u.searches}\t${u.fetches}\t${r.effort}\t${u.tier}")
+        out.push_str("\t${r.wait_ms}\t${r.think_ms}\t${digest(r.raw)}\n")
+    }
+    for l in s.limits {
+        out.push_str("limit\t${l.id}\tdev\tfile\t${s.id}\t${stamp(l.at)}\tclaude\t${l.window}\t${l.kind}")
+        out.push_str("\t${stamp_opt(l.resets_at)}\t${l.model}\tclaude\t1\tclaude-transcript\n")
+    }
+}
+
+priv fn hex64(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_hex(v, 16, .Lower)
+    b.to_str() ?? ""
+}

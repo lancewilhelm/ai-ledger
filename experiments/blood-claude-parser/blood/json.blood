@@ -1,0 +1,428 @@
+/// Decoding of transcript rows with the rules of Go's `encoding/json`: object keys match in any
+/// ASCII case, the last duplicate wins, `null` keeps the zero value, and a value of the wrong
+/// type rejects the whole document.
+namespace claudeparse
+
+/// One transcript row. The slices are raw JSON inside the line, and empty when absent.
+pub struct Row {
+    kind: str = "", uuid: str = "", parent: str = "", session: str = "", timestamp: str = "", cwd: str = "",
+    branch: str = "", version: str = "", entrypoint: str = "", request: str = "", effort: str = "", title: str = "",
+    sidechain: bool = false, api_error: bool = false, think_ms: i64 = 0, cost: Option<f64> = .None,
+    error_params: [u8], message: [u8],
+}
+
+pub struct Usage {
+    input: i64 = 0, cache_write: i64 = 0, cache_read: i64 = 0, output: i64 = 0, reasoning: i64 = 0,
+    write_5m: i64 = 0, write_1h: i64 = 0, searches: i64 = 0, fetches: i64 = 0, tier: str = "",
+}
+
+pub struct Message {
+    id: str = "", model: str = "", role: str = "", stop: str = "", content: [u8], usage: Option<Usage> = .None,
+}
+
+pub struct Block {
+    kind: str = "", text: str = "", thinking: str = "", id: str = "", name: str = "", tool_use: str = "",
+    is_error: bool = false, input: [u8], content: [u8],
+}
+
+pub struct LimitInfo { kind: str = "", window: str = "", status: str = "", resets_at: Option<Time> = .None }
+
+/// The index of `raw` in `names`, ignoring ASCII case, or `names.len()`.
+priv fn key_index(raw: [u8], names: [str]) -> u64 {
+    if std.bytes.find_byte(raw, 0, raw.len(), '\\') < raw.len() {
+        let key = std.json.key_str(raw) ?? ""
+        return key_index(key, names)
+    }
+    for i in 0..names.len() {
+        if same_fold(raw, names[i]) { return i }
+    }
+    names.len()
+}
+
+/// Moves to the next member and returns the index of its key in `names`, or `names.len()`.
+priv fn next_key(mut p: std.json.Pull, names: [str]) -> Option<u64> fails { std.json.Bad } {
+    let .Some(raw) = p.next_field_key()? else { return .None }
+    .Some(key_index(raw, names))
+}
+
+@inline
+priv fn same_fold(raw: [u8], name: [u8]) -> bool {
+    if raw.len() != name.len() { return false }
+    for i in 0..raw.len() {
+        if raw[i] != name[i] && std.text.ascii_lower(raw[i]) != std.text.ascii_lower(name[i]) { return false }
+    }
+    true
+}
+
+priv fn is_null(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.peek_kind()? != .Null { return false }
+    p.read_null()?
+    true
+}
+
+priv fn read_str(mut p: std.json.Pull, mut out: str) fails { std.json.Bad } {
+    if !is_null(mut p)? { out = p.read_str()? }
+}
+
+priv fn read_int(mut p: std.json.Pull, mut out: i64) fails { std.json.Bad } {
+    if !is_null(mut p)? { out = p.read_i64()? }
+}
+
+priv fn read_bool(mut p: std.json.Pull, mut out: bool) fails { std.json.Bad } {
+    if !is_null(mut p)? { out = p.read_bool()? }
+}
+
+/// A byte range of the parsed text. The ownership checker refuses to keep the slices that
+/// `Pull.read_raw` returns while the parser moves on, so values are kept as ranges.
+@derive(Copy)
+priv struct Range { from: u64 = 0, to: u64 = 0 }
+
+priv fn read_range(mut p: std.json.Pull) -> Range fails { std.json.Bad } {
+    let len = p.read_raw()?.len()
+    let to = p.offset()
+    Range { from: to - len, to }
+}
+
+priv fn finish(p: std.json.Pull) fails { std.json.Bad } {
+    if !p.at_end() { fail std.json.Bad { at: p.offset(), field: .None, expected: "the end", found: .Other } }
+}
+
+priv const ROW_KEYS: [str; 18] = [
+    "type", "uuid", "parentUuid", "sessionId", "timestamp", "cwd", "gitBranch", "version", "entrypoint",
+    "requestId", "effort", "customTitle", "isSidechain", "isApiErrorMessage", "thinkingDurationMs",
+    "totalCostUSD", "apiErrorParams", "message",
+]
+
+pub fn read_row(line: [u8]) -> Row fails { std.json.Bad } {
+    let r = Row { error_params: line[0..0], message: line[0..0] }
+    let params = Range {}
+    let message = Range {}
+    let p = std.json.Pull.new(line)
+    if is_null(mut p)? { return r }
+    p.enter_object()?
+    while next_key(mut p, ROW_KEYS)? is .Some(key) {
+        match key {
+            0 => read_str(mut p, mut r.kind)?,
+            1 => read_str(mut p, mut r.uuid)?,
+            2 => read_str(mut p, mut r.parent)?,
+            3 => read_str(mut p, mut r.session)?,
+            4 => read_str(mut p, mut r.timestamp)?,
+            5 => read_str(mut p, mut r.cwd)?,
+            6 => read_str(mut p, mut r.branch)?,
+            7 => read_str(mut p, mut r.version)?,
+            8 => read_str(mut p, mut r.entrypoint)?,
+            9 => read_str(mut p, mut r.request)?,
+            10 => read_str(mut p, mut r.effort)?,
+            11 => read_str(mut p, mut r.title)?,
+            12 => read_bool(mut p, mut r.sidechain)?,
+            13 => read_bool(mut p, mut r.api_error)?,
+            14 => read_int(mut p, mut r.think_ms)?,
+            15 => { r.cost = if is_null(mut p)? { .None } else { .Some(p.read_f64()?) } },
+            16 => { params = read_range(mut p)? },
+            17 => { message = read_range(mut p)? },
+            _ => p.skip_value()?,
+        }
+    }
+    finish(p)?
+    r.error_params = line[params.from..params.to]
+    r.message = line[message.from..message.to]
+    r
+}
+
+pub fn read_message(raw: [u8]) -> Message fails { std.json.Bad } {
+    let m = Message { content: raw[0..0] }
+    let content = Range {}
+    let p = std.json.Pull.new(raw)
+    if is_null(mut p)? { return m }
+    p.enter_object()?
+    while next_key(mut p, ["id", "model", "role", "stop_reason", "content", "usage"])? is .Some(key) {
+        match key {
+            0 => read_str(mut p, mut m.id)?,
+            1 => read_str(mut p, mut m.model)?,
+            2 => read_str(mut p, mut m.role)?,
+            3 => read_str(mut p, mut m.stop)?,
+            4 => { content = read_range(mut p)? },
+            5 => {
+                if is_null(mut p)? { m.usage = .None } else {
+                    let u = std.mem.take(mut m.usage) ?? Usage {}
+                    read_usage(mut p, mut u)?
+                    m.usage = .Some(move u)
+                }
+            },
+            _ => p.skip_value()?,
+        }
+    }
+    finish(p)?
+    m.content = raw[content.from..content.to]
+    m
+}
+
+/// The `role` and `content` of a user message, which has no other checked fields.
+pub fn read_user_content(raw: [u8]) -> [u8] fails { std.json.Bad } {
+    let content = Range {}
+    let p = std.json.Pull.new(raw)
+    if is_null(mut p)? { return raw[0..0] }
+    p.enter_object()?
+    let role = ""
+    while next_key(mut p, ["role", "content"])? is .Some(key) {
+        match key {
+            0 => read_str(mut p, mut role)?,
+            1 => { content = read_range(mut p)? },
+            _ => p.skip_value()?,
+        }
+    }
+    finish(p)?
+    raw[content.from..content.to]
+}
+
+priv fn read_usage(mut p: std.json.Pull, mut u: Usage) fails { std.json.Bad } {
+    p.enter_object()?
+    while next_key(mut p, [
+            "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens", "service_tier",
+            "output_tokens_details", "cache_creation", "server_tool_use",
+        ])? is .Some(key) {
+        match key {
+            0 => read_int(mut p, mut u.input)?,
+            1 => read_int(mut p, mut u.cache_write)?,
+            2 => read_int(mut p, mut u.cache_read)?,
+            3 => read_int(mut p, mut u.output)?,
+            4 => read_str(mut p, mut u.tier)?,
+            5 => {
+                let unused: i64 = 0
+                read_pair(mut p, ["thinking_tokens"], mut u.reasoning, mut unused)?
+            },
+            6 => read_pair(mut p, ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"], mut u.write_5m, mut u.write_1h)?,
+            7 => read_pair(mut p, ["web_search_requests", "web_fetch_requests"], mut u.searches, mut u.fetches)?,
+            _ => p.skip_value()?,
+        }
+    }
+}
+
+/// Reads an object that has one or two integer fields.
+priv fn read_pair(mut p: std.json.Pull, names: [str], mut a_out: i64, mut b_out: i64) fails { std.json.Bad } {
+    if is_null(mut p)? { return }
+    p.enter_object()?
+    while next_key(mut p, names)? is .Some(key) {
+        match key {
+            0 => read_int(mut p, mut a_out)?,
+            1 if names.len() == 2 => read_int(mut p, mut b_out)?,
+            _ => p.skip_value()?,
+        }
+    }
+}
+
+pub fn read_block(raw: [u8]) -> Block fails { std.json.Bad } {
+    let b = Block { input: raw[0..0], content: raw[0..0] }
+    let input = Range {}
+    let content = Range {}
+    let p = std.json.Pull.new(raw)
+    if is_null(mut p)? { return b }
+    p.enter_object()?
+    while next_key(mut p, ["type", "text", "thinking", "id", "name", "tool_use_id", "is_error", "input", "content"])? is .Some(key) {
+        match key {
+            0 => read_str(mut p, mut b.kind)?,
+            1 => read_str(mut p, mut b.text)?,
+            2 => read_str(mut p, mut b.thinking)?,
+            3 => read_str(mut p, mut b.id)?,
+            4 => read_str(mut p, mut b.name)?,
+            5 => read_str(mut p, mut b.tool_use)?,
+            6 => read_bool(mut p, mut b.is_error)?,
+            7 => { input = read_range(mut p)? },
+            8 => { content = read_range(mut p)? },
+            _ => p.skip_value()?,
+        }
+    }
+    b.input = raw[input.from..input.to]
+    b.content = raw[content.from..content.to]
+    b
+}
+
+/// The raw elements of an array. `null` counts as an empty one.
+pub fn read_elements(raw: [u8]) -> Vec<[u8]> fails { std.json.Bad } {
+    let out: Vec<[u8]> = []
+    let p = std.json.Pull.new(raw)
+    if is_null(mut p)? { return out }
+    p.enter_array()?
+    while p.next_elem_kind()?.is_some() {
+        let at = read_range(mut p)?
+        out.push(move raw[at.from..at.to])
+    }
+    out
+}
+
+/// A string value. `null` counts as an empty one.
+pub fn read_text(raw: [u8]) -> str fails { std.json.Bad } {
+    let p = std.json.Pull.new(raw)
+    let s = ""
+    read_str(mut p, mut s)?
+    s
+}
+
+/// The non-empty `text` fields of an array of blocks, joined by newlines.
+priv fn read_block_texts(raw: [u8]) -> str fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    for element in read_elements(raw)? {
+        let p = std.json.Pull.new(element)
+        if is_null(mut p)? { continue }
+        p.enter_object()?
+        let kind = ""
+        let text = ""
+        while next_key(mut p, ["type", "text"])? is .Some(key) {
+            match key {
+                0 => read_str(mut p, mut kind)?,
+                1 => read_str(mut p, mut text)?,
+                _ => p.skip_value()?,
+            }
+        }
+        if !text.is_empty() { parts.push(text) }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Text of a tool result: a string, the texts of its blocks, or else the raw JSON.
+pub fn result_text(raw: [u8]) -> str {
+    if raw.is_empty() { return "" }
+    read_text(raw) ?? read_block_texts(raw) ?? std.text.from_utf8_lossy(raw)
+}
+
+/// `rate_limit_info`, or `.None` when it is missing or null.
+pub fn read_limit_info(raw: [u8]) -> Option<LimitInfo> fails { std.json.Bad } {
+    let found: Option<LimitInfo> = .None
+    let p = std.json.Pull.new(raw)
+    if is_null(mut p)? { return .None }
+    p.enter_object()?
+    while next_key(mut p, ["rate_limit_info"])? is .Some(key) {
+        if key != 0 {
+            p.skip_value()?
+            continue
+        }
+        if is_null(mut p)? {
+            found = .None
+            continue
+        }
+        let info = std.mem.take(mut found) ?? LimitInfo {}
+        p.enter_object()?
+        while next_key(mut p, ["rateLimitType", "window", "status", "resetsAt"])? is .Some(key) {
+            match key {
+                0 => read_str(mut p, mut info.kind)?,
+                1 => read_str(mut p, mut info.window)?,
+                2 => read_str(mut p, mut info.status)?,
+                3 => { info.resets_at = read_any_time(mut p)? },
+                _ => p.skip_value()?,
+            }
+        }
+        found = .Some(move info)
+    }
+    found
+}
+
+/// A time as text, or as Unix seconds, milliseconds or microseconds.
+priv fn read_any_time(mut p: std.json.Pull) -> Option<Time> fails { std.json.Bad } {
+    let kind = p.peek_kind()?
+    if kind == .Str {
+        let t = parse_time(p.read_str()?)
+        return if t.is_zero() { .None } else { .Some(t) }
+    }
+    if kind != .Number {
+        p.skip_value()?
+        return .None
+    }
+    let x = p.read_f64()?
+    if x <= 0.0 { return .None }
+    if x > 1e14 { x /= 1e6 } else if x > 1e11 { x /= 1e3 }
+    .Some(Time { sec: x.to_i64(), nano: 0 })
+}
+
+/// Appends valid JSON without spaces and with Go's HTML escapes.
+pub fn push_compact(mut out: std.bytes.Bytes, raw: [u8]) {
+    let run: u64 = 0
+    let i: u64 = 0
+    let quoted = false
+    while i < raw.len() {
+        let c = raw[i]
+        if quoted && c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '"' { quoted = !quoted }
+        let skip: u64 = if !quoted && c <= ' ' { 1 } else { escape_len(raw, i) }
+        if skip > 0 {
+            out.push_bytes(raw[run..i])
+            if quoted { push_escape(mut out, raw, i) }
+            run = i + skip
+            i = run
+        } else {
+            i += 1
+        }
+    }
+    out.push_bytes(raw[run..])
+}
+
+/// How many bytes at `i` Go's HTML-safe encoder replaces: `<`, `>`, `&`, U+2028 or U+2029.
+@inline
+priv fn escape_len(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c == '<' || c == '>' || c == '&' { return 1 }
+    if c == 0xe2 && i + 2 < b.len() && b[i + 1] == 0x80 && (b[i + 2] == 0xa8 || b[i + 2] == 0xa9) { 3 } else { 0 }
+}
+
+priv fn push_escape(mut out: std.bytes.Bytes, b: [u8], i: u64) {
+    out.push_str("\\u")
+    let code: u64 = if b[i] == 0xe2 { 0x2000 + (b[i + 2] - 0x80).to_u64() } else { b[i].to_u64() }
+    out.push_hex(code, 4, .Lower)
+}
+
+/// Appends a JSON string the way Go's `json.Marshal` writes it.
+priv fn push_string(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let n = escape_len(b, i)
+        if n > 0 {
+            push_escape(mut out, b, i)
+            i += n
+            continue
+        }
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c >= ' ' {
+            out.push_byte(c)
+        } else if c == '\n' { out.push_str("\\n") } else if c == '\r' { out.push_str("\\r") } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == 8 { out.push_str("\\b") } else if c == 12 { out.push_str("\\f") } else {
+            push_escape(mut out, b, i)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+/// The same bytes as Go's `json.Marshal(claudeUsage)`.
+pub fn usage_json(u: Usage) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"input_tokens\":")
+    out.push_i64(u.input)
+    out.push_str(",\"cache_creation_input_tokens\":")
+    out.push_i64(u.cache_write)
+    out.push_str(",\"cache_read_input_tokens\":")
+    out.push_i64(u.cache_read)
+    out.push_str(",\"output_tokens\":")
+    out.push_i64(u.output)
+    out.push_str(",\"output_tokens_details\":{\"thinking_tokens\":")
+    out.push_i64(u.reasoning)
+    out.push_str("},\"cache_creation\":{\"ephemeral_5m_input_tokens\":")
+    out.push_i64(u.write_5m)
+    out.push_str(",\"ephemeral_1h_input_tokens\":")
+    out.push_i64(u.write_1h)
+    out.push_str("},\"server_tool_use\":{\"web_search_requests\":")
+    out.push_i64(u.searches)
+    out.push_str(",\"web_fetch_requests\":")
+    out.push_i64(u.fetches)
+    out.push_str("},\"service_tier\":")
+    push_string(mut out, u.tier)
+    out.push_byte('}')
+    out.into_vec()
+}

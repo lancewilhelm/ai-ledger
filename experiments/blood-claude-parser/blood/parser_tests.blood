@@ -1,0 +1,31 @@
+namespace claudeparse
+
+test "times follow Go's formats" {
+    assert parse_time("1970-01-01T00:00:01.5Z") == Time { sec: 1, nano: 500000000 }
+    assert parse_time("1970-01-01T01:00:00+01:00") == Time { sec: 0, nano: 0 }
+    assert parse_time("2026-02-29T00:00:00Z").is_zero()
+}
+
+test "rows of one request count once" {
+    let s = Session.new("p/a.jsonl")
+    s.push_line("{\"type\":\"assistant\",\"requestId\":\"r\",\"message\":{\"model\":\"m\",\"usage\":{\"output_tokens\":2}}}")
+    s.push_line("{\"type\":\"assistant\",\"requestId\":\"r\",\"message\":{\"model\":\"m\",\"usage\":{\"output_tokens\":9}}}")
+    s.push_line("{\"type\":\"assistant\",\"requestId\":\"r\",\"message\":{\"model\":\"m\",\"usage\":{\"output_tokens\":4}}}")
+    s.finish()
+    assert s.messages.len() == 1
+    assert s.usage.len() == 1
+    assert s.usage[0].usage.output == 9
+}
+
+test "invalid rows are ignored" {
+    let s = Session.new("p/a.jsonl")
+    s.push_line("{\"type\":\"user\"")
+    s.push_line("{\"type\":\"user\",\"timestamp\":5,\"message\":{\"content\":\"x\"}}")
+    assert s.is_empty()
+}
+
+test "HTML characters are escaped as in Go" {
+    let out = std.bytes.Bytes.new()
+    push_compact(mut out, "{ \"a\" : \"<\\\"&\" }")
+    assert out.to_str()? == "{\"a\":\"\\u003c\\\"\\u0026\"}"
+}

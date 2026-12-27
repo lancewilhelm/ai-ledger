@@ -1,0 +1,327 @@
+/// The Claude transcript parser, a port of `internal/parser/claude.go`.
+namespace claudeparse
+
+pub struct MessageRecord {
+    id: str, native: str, parent: str, assistant: bool, model: str = "", text: str = "", thinking: str = "",
+    content: Vec<u8> = [], stop: str = "", at: Time, duration_ms: i64 = 0,
+}
+
+pub struct ToolRecord {
+    id: str, message: str, call: str, name: str, input: Vec<u8>, output: str = "", status: str = "",
+    is_error: bool = false, at: Time,
+}
+
+pub struct UsageRecord {
+    id: str, model: str, request: str, at: Time, usage: Usage, effort: str, wait_ms: i64, think_ms: i64, raw: Vec<u8>,
+}
+
+pub struct LimitRecord { id: str, at: Time, window: str, kind: str, resets_at: Option<Time>, model: str }
+
+/// Rows that share a request ID are one API call. This collects their parts.
+priv struct Call { message: u64, usage: Option<u64> = .None, texts: Vec<str> = [], thinkings: Vec<str> = [], blocks: Vec<Vec<u8>> = [] }
+
+/// The state and the result of parsing one transcript.
+pub struct Session {
+    rel: str,
+    id: str = "",
+    native: str = "",
+    cwd: str = "",
+    branch: str = "",
+    originator: str = "",
+    sidechain: bool,
+    custom_title: str = "",
+    first_title: Vec<u8> = [],
+    started: Time = ZERO_TIME,
+    ended: Time = ZERO_TIME,
+    reported_cost: Option<f64> = .None,
+    messages: Vec<MessageRecord> = [],
+    tools: Vec<ToolRecord> = [],
+    usage: Vec<UsageRecord> = [],
+    limits: Vec<LimitRecord> = [],
+    priv in_subagents: bool,
+    priv line: u64 = 0,
+    priv last_input: Time = ZERO_TIME,
+    priv last_model: str = "",
+    priv model_counts: Map<str, u64>,
+    priv calls: Vec<Call> = [],
+    priv call_index: Map<str, u64>,
+    priv tool_index: Map<str, u64>,
+    priv request_start: Map<str, Time>,
+}
+
+pub fn Session.new(rel: str) -> Session {
+    Session {
+        rel: rel.clone(), sidechain: false, in_subagents: rel.contains("subagents"), model_counts: Map.new(),
+        call_index: Map.new(), tool_index: Map.new(), request_start: Map.new(),
+    }
+}
+
+pub fn Session.is_empty(s: Session) -> bool {
+    s.messages.is_empty() && s.usage.is_empty() && s.tools.is_empty()
+}
+
+pub fn Session.title(s: Session) -> Vec<u8> {
+    if !s.custom_title.is_empty() { return std.bytes.of_str(s.custom_title) }
+    if !s.first_title.is_empty() { return s.first_title.clone() }
+    std.bytes.of_str("Claude ${s.native}")
+}
+
+/// The model with the most calls. Ties go to the first name in byte order.
+pub fn Session.primary_model(s: Session) -> str {
+    let best = ""
+    let most: u64 = 0
+    s.model_counts.for_each { name, n =>
+        if n > most || (n == most && name < best) {
+            best = name.clone()
+            most = n
+        }
+    }
+    best
+}
+
+/// Fills in what depends on the whole file.
+pub fn Session.finish(mut s: Session) {
+    if s.native.is_empty() { s.native = file_base(s.rel) }
+    s.ensure_id()
+    s.sidechain = s.sidechain || s.in_subagents
+}
+
+/// The first message fixes the ID. Subagent files get one of their own.
+priv fn Session.ensure_id(mut s: Session) {
+    if !s.id.is_empty() { return }
+    let h = IdHash.new("dev")
+    h.add("claude")
+    if s.sidechain || s.in_subagents { h.add(s.rel) } else if s.native.is_empty() { h.add(file_base(s.rel)) } else { h.add(s.native) }
+    s.id = h.finish("sess")
+}
+
+priv fn record_id(prefix: str, session: str, ordinal: u64, key: str) -> str {
+    let h = IdHash.new(session)
+    h.add("$ordinal")
+    h.add(key)
+    h.finish(prefix)
+}
+
+/// Takes one line of the file. Lines that are not valid rows are ignored, as in Go.
+pub fn Session.push_line(mut s: Session, line: [u8]) {
+    s.line += 1
+    let text = trim(line)
+    if text.is_empty() { return }
+    let .Ok(row) = try read_row(text) else { return }
+    if s.native.is_empty() { s.native = row.session.clone() }
+    if s.cwd.is_empty() { s.cwd = row.cwd.clone() }
+    if s.branch.is_empty() { s.branch = row.branch.clone() }
+    if s.originator.is_empty() { s.originator = row.entrypoint.clone() }
+    if row.sidechain { s.sidechain = true }
+    let at = parse_time(row.timestamp)
+    if !at.is_zero() {
+        if s.started.is_zero() || s.started.after(at) { s.started = at }
+        if at.after(s.ended) { s.ended = at }
+    }
+    if row.kind == "user" {
+        s.push_user(row, at)
+    } else if row.kind == "assistant" {
+        s.push_assistant(row, at)
+    } else if row.kind == "api-request" {
+        if !row.request.is_empty() && !at.is_zero() { s.request_start.insert(row.request.clone(), at) }
+    } else if row.kind == "custom-title" {
+        if !row.title.is_empty() { s.custom_title = row.title.clone() }
+    } else if row.kind == "cost-state" {
+        if row.cost.is_some() { s.reported_cost = row.cost }
+    }
+}
+
+priv fn Session.push_user(mut s: Session, row: Row, at: Time) {
+    if !at.is_zero() { s.last_input = at }
+    let .Ok(content) = try read_user_content(row.message) else { return }
+    s.ensure_id()
+    let text = read_text(content) ?? s.apply_results(content) ?? ""
+    if trim(text).is_empty() { return }
+    if s.first_title.is_empty() { s.first_title = title_of(text) }
+    s.messages.push(MessageRecord {
+        id: record_id("msg", s.id, s.messages.len(), row.uuid),
+        native: row.uuid.clone(),
+        parent: row.parent.clone(),
+        assistant: false,
+        text,
+        content: content.to_vec(),
+        at,
+    })
+}
+
+/// Stores the tool results of a user row and returns its own text. One bad block rejects them all.
+priv fn Session.apply_results(mut s: Session, content: [u8]) -> str fails { std.json.Bad } {
+    let blocks: Vec<Block> = []
+    for raw in read_elements(content)? { blocks.push(read_block(raw)?) }
+    let texts: Vec<str> = []
+    for b in blocks {
+        if b.kind == "text" {
+            if !b.text.is_empty() { texts.push(b.text.clone()) }
+        } else if b.kind == "tool_result" {
+            if s.tool_index.lookup(b.tool_use) is .Some(i) {
+                s.tools[i].output = result_text(b.content)
+                s.tools[i].is_error = b.is_error
+                if b.is_error { s.tools[i].status = "error" } else if s.tools[i].status.is_empty() { s.tools[i].status = "completed" }
+            }
+        }
+    }
+    std.text.join(texts, "\n")
+}
+
+priv fn Session.push_assistant(mut s: Session, row: Row, at: Time) {
+    let .Ok(msg) = try read_message(row.message) else { return }
+    s.ensure_id()
+    if row.api_error { s.push_limit(row, msg, at) }
+    if !msg.model.is_empty() { s.last_model = msg.model.clone() }
+    let key = if !row.request.is_empty() { row.request.clone() } else if !msg.id.is_empty() { msg.id.clone() } else { "line:${s.line}" }
+
+    let ci = s.calls.len()
+    if s.call_index.lookup(key) is .Some(found) {
+        ci = found
+        let m = s.calls[ci].message
+        if !msg.stop.is_empty() { s.messages[m].stop = msg.stop.clone() }
+        if row.think_ms > s.messages[m].duration_ms { s.messages[m].duration_ms = row.think_ms }
+    } else {
+        s.calls.push(Call { message: s.messages.len() })
+        s.messages.push(MessageRecord {
+            id: record_id("msg", s.id, s.messages.len(), key),
+            native: msg.id.clone(),
+            parent: row.parent.clone(),
+            assistant: true,
+            model: msg.model.clone(),
+            stop: msg.stop.clone(),
+            at,
+            duration_ms: row.think_ms,
+        })
+        s.call_index.insert(key.clone(), ci)
+        if !msg.model.is_empty() { s.model_counts.insert(msg.model.clone(), (s.model_counts.lookup(msg.model) ?? 0) + 1) }
+    }
+    s.push_blocks(ci, msg.content, at)
+    if msg.usage is .Some(u) { s.push_usage(ci, row, msg.model, u, key, at) }
+}
+
+priv fn Session.push_blocks(mut s: Session, ci: u64, content: [u8], at: Time) {
+    let m = s.calls[ci].message
+    if (try read_elements(content)) is .Ok(elements) {
+        for raw in elements {
+            s.calls[ci].blocks.push(raw.to_vec())
+            let .Ok(b) = try read_block(raw) else { continue }
+            if b.kind == "text" {
+                if !b.text.is_empty() { s.calls[ci].texts.push(b.text.clone()) }
+            } else if b.kind == "thinking" {
+                if !b.thinking.is_empty() { s.calls[ci].thinkings.push(b.thinking.clone()) }
+            } else if b.kind == "tool_use" {
+                if !b.id.is_empty() && s.tool_index.contains(b.id) { continue }
+                let ordinal = s.tools.len()
+                s.tools.push(ToolRecord {
+                    id: record_id("tc", s.id, ordinal, b.id),
+                    message: s.messages[m].id.clone(),
+                    call: b.id.clone(),
+                    name: b.name.clone(),
+                    input: b.input.to_vec(),
+                    at,
+                })
+                if !b.id.is_empty() { s.tool_index.insert(b.id.clone(), ordinal) }
+            }
+        }
+    } else {
+        let text = read_text(content) ?? ""
+        if !text.is_empty() { s.calls[ci].texts.push(text) }
+    }
+    // Go rebuilds these after every row too, so both versions do the same work here.
+    s.messages[m].text = std.text.join(s.calls[ci].texts, "\n")
+    s.messages[m].thinking = std.text.join(s.calls[ci].thinkings, "\n")
+    if !s.calls[ci].blocks.is_empty() {
+        let out = std.bytes.Bytes.new()
+        for i in 0..s.calls[ci].blocks.len() {
+            out.push_byte(if i == 0 { '[' } else { ',' })
+            push_compact(mut out, s.calls[ci].blocks[i])
+        }
+        out.push_byte(']')
+        s.messages[m].content = out.into_vec()
+    }
+}
+
+/// Keeps one usage record per API call: the one with the most output tokens, the latest on a tie.
+priv fn Session.push_usage(mut s: Session, ci: u64, row: Row, model: str, usage: Usage, key: str, at: Time) {
+    let raw = usage_json(usage)
+    let u = usage.clone()
+    if u.write_5m == 0 && u.write_1h == 0 && u.cache_write > 0 { u.write_5m = u.cache_write }
+    let when = if at.is_zero() { s.started } else { at }
+    let wait: i64 = 0
+    let requested = s.request_start.lookup(row.request) ?? ZERO_TIME
+    if !requested.is_zero() && when.after(requested) {
+        wait = wait_ms(when, requested)
+    } else if !s.last_input.is_zero() && when.after(s.last_input) {
+        wait = wait_ms(when, s.last_input)
+    }
+    let h = IdHash.new(s.id)
+    h.add(key)
+    let ev = UsageRecord {
+        id: h.finish("use"),
+        model: model.clone(),
+        request: row.request.clone(),
+        at: when,
+        usage: move u,
+        effort: row.effort.clone(),
+        wait_ms: wait,
+        think_ms: if row.think_ms < 0 || row.think_ms > MAX_WAIT_MS { 0 } else { row.think_ms },
+        raw,
+    }
+    if s.calls[ci].usage is .Some(i) {
+        if ev.usage.output >= s.usage[i].usage.output {
+            if ev.think_ms == 0 { ev.think_ms = std.num.max(s.usage[i].think_ms, 0) }
+            if ev.wait_ms == 0 { ev.wait_ms = std.num.max(s.usage[i].wait_ms, 0) }
+            s.usage[i] = move ev
+        }
+    } else {
+        s.calls[ci].usage = .Some(s.usage.len())
+        s.usage.push(move ev)
+    }
+    if !when.is_zero() { s.last_input = when }
+}
+
+/// Records an API error that says a plan limit was reached or is close.
+priv fn Session.push_limit(mut s: Session, row: Row, msg: Message, at: Time) {
+    if at.is_zero() { return }
+    let window = ""
+    let kind = "hit"
+    let resets_at: Option<Time> = .None
+    let info: Option<LimitInfo> = if row.error_params.len() > 2 { read_limit_info(row.error_params) ?? .None } else { .None }
+    if info is .Some(found) {
+        window = std.text.lower(std.text.from_utf8_lossy(trim(if found.kind.is_empty() { found.window } else { found.kind })))
+        if found.status == "allowed_warning" { kind = "warning" }
+        resets_at = found.resets_at
+    } else {
+        // Older Claude Code versions only say it in the text.
+        let text = result_text(msg.content)
+        let low = std.text.lower(text)
+        if !low.contains("hit your") && !low.contains("usage limit reached") { return }
+        if low.contains("session limit") || low.contains("5-hour") { window = "five_hour" } else if low.contains("weekly limit") {
+            window = "seven_day"
+        } else if low.contains("monthly") { window = "monthly" }
+        if after(text, "Claude AI usage limit reached|") is .Some(from) { resets_at = leading_seconds(trim(text[from..])) }
+    }
+    s.limits.push(LimitRecord {
+        id: s.limit_id(),
+        at,
+        window,
+        kind,
+        resets_at,
+        model: if msg.model.is_empty() { s.last_model.clone() } else { msg.model.clone() },
+    })
+}
+
+priv fn Session.limit_id(s: Session) -> str {
+    let h = IdHash.new(s.id)
+    h.add("${s.line}")
+    h.finish("le")
+}
+
+/// The first word as positive Unix seconds.
+priv fn leading_seconds(b: [u8]) -> Option<Time> {
+    let to: u64 = 0
+    while to < b.len() && b[to] > ' ' { to += 1 }
+    let sec = std.num.parse_i64(std.text.from_utf8_lossy(b[0..to])) ?? 0
+    if sec > 0 { .Some(Time { sec, nano: 0 }) } else { .None }
+}
