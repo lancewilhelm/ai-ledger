@@ -1,0 +1,32 @@
+
+   	 
+not json
+[1,2]
+null
+"text"
+{
+{"type":"user"} trailing
+{"TYPE":"user","SessionID":"folded","timestamp":"2026-03-01T10:00:00.000Z","message":{"Content":"case folded keys"},"UUID":"x"}
+{"type":"assistant","type":"user","timestamp":"2026-03-01T10:00:01.000Z","message":{"content":"last key wins"}}
+{"\u0074ype":"user","timestamp":"2026-03-01T10:00:02.000Z","message":{"content":"escaped key \u00e9 \ud83d\ude00 \ud800 end \/ \b\f\u0000"}}
+{"type":"user","timestamp":5,"message":{"content":"wrong type drops the row"}}
+{"type":"user","timestamp":null,"uuid":null,"message":{"content":"null keeps the zero value"}}
+{"type":"user","timestamp":"2026-03-01T10:00:03.000Z"}
+{"type":"user","timestamp":"2026-03-01T10:00:04.000Z","message":null}
+{"type":"user","timestamp":"2026-03-01T10:00:05.000Z","message":"text"}
+{"type":"user","timestamp":"2026-03-01T10:00:06.000Z","message":{"content":[{"type":"text","text":"ok"},{"type":"text","text":7}]}}
+{"type":"user","timestamp":"2026-03-01T10:00:07.000Z","message":{"content":[null,{"type":"text","text":"after null"}]}}
+{"type":"user","timestamp":"2026-03-01T10:00:08.000Z","message":{"content":{"type":"text"}}}
+  { "type" : "assistant" , "timestamp" : "2026-03-01T10:00:09.000Z" , "requestId" : "s1", "message" : { "model" : "m" , "content" : [ { "type" : "text" , "text" : "sp aced <&>" } , 5 , "s" , null, { "type" : "tool_use" , "id" : "" , "name" : "N" }, { "type" : "tool_use" , "id" : "z" , "input" : null } ] } }  
+{"type":"user","timestamp":"2026-03-01T10:00:10.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"z","content":{"a": 1}},{"type":"tool_result","tool_use_id":"z","content":[{"text":"q"},{"text":1}],"is_error":null}]}}
+{"type":"assistant","timestamp":"2026-03-01T10:00:11.000Z","message":null}
+{"type":"assistant","timestamp":"2026-03-01T10:00:12.000Z","requestId":"n1","message":{"usage":{"input_tokens":1.0}}}
+{"type":"assistant","timestamp":"2026-03-01T10:00:13.000Z","requestId":"n2","message":{"usage":{"input_tokens":1e2}}}
+{"type":"assistant","timestamp":"2026-03-01T10:00:14.000Z","requestId":"n3","message":{"usage":{"input_tokens":9223372036854775808}}}
+{"type":"assistant","timestamp":"2026-03-01T10:00:15.000Z","requestId":"n4","message":{"usage":{"input_tokens":-7,"output_tokens":-0,"service_tier":"a<\"\\\n\u0001\u007f\u2029é","cache_creation":null}}}
+{"type":"assistant","requestId":"n5","message":{"model":"later","usage":{"output_tokens":3,"output_tokens":4}}}
+{"type":"cost-state","totalCostUSD":12}
+{"type":"cost-state","totalCostUSD":null}
+{"type":"cost-state","totalCostUSD":"1"}
+{"type":"user","timestamp":"2026-03-01T10:00:16.000Z","message":{"content":"no final newline","content":null}}
+{"type":"user","timestamp":"2026-03-01T10:00:17.000Z","message":{"content":"no final newline"}}

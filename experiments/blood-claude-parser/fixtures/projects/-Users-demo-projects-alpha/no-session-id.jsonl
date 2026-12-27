@@ -1,0 +1,4 @@
+{"type":"user","timestamp":"2026-03-01T10:00:00.000Z","message":{"content":"/clear \t"}}
+{"type":"user","timestamp":"2026-03-01T10:00:01.000Z","message":{"content":"  　 "}}
+{"type":"assistant","timestamp":"2026-03-01T10:00:02.000Z","message":{"content":"string content","usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":10,"service_tier":"standard"}}}
+{"type":"assistant","timestamp":"2026-03-01T10:00:03.000Z","message":{"id":"msg_x","content":[],"usage":null}}

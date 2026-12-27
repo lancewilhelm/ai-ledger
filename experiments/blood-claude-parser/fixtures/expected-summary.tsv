@@ -1,0 +1,32 @@
+file	-Users-demo-projects-alpha/compressed.jsonl.zst	1	4	2	2	0	75	7	585	36	15
+model	claude-haiku-5-5	1	1	0	55	0	7	0	2	1
+model	claude-opus-5-5	1	3	100	20	30	90	40	0	0
+file	-Users-demo-projects-alpha/empty.jsonl	0	0	0	0	0	0	0	0	0	0
+file	-Users-demo-projects-alpha/json-rules.jsonl	1	10	2	2	0	124	0	323	4	25
+model		1	-7	0	0	0	0	0	0	0
+model	later	1	0	0	0	0	4	0	0	0
+file	-Users-demo-projects-alpha/limits.jsonl	1	12	0	1	9	186	0	366	0	0
+model	claude-opus-5-5	1	3	0	0	0	10	0	0	0
+file	-Users-demo-projects-alpha/metadata-only.jsonl	0	0	0	0	0	0	0	0	0	0
+file	-Users-demo-projects-alpha/no-session-id.jsonl	1	3	0	1	0	22	0	11	0	0
+model		1	3	0	0	0	10	0	0	0
+file	-Users-demo-projects-alpha/sess-a/subagents/agent-1.jsonl	1	2	0	1	0	12	0	41	0	0
+model	claude-opus-5-5	1	2	0	0	0	4	0	0	0
+file	-Users-demo-projects-alpha/session.jsonl	1	4	2	2	0	75	7	585	36	15
+model	claude-haiku-5-5	1	1	0	55	0	7	0	2	1
+model	claude-opus-5-5	1	3	100	20	30	90	40	0	0
+file	-Users-demo-projects-alpha/times.jsonl	1	22	0	0	0	166	0	210	0	0
+file	-Users-demo-projects-alpha/waits.jsonl	1	9	0	8	0	4	0	6	0	0
+model	claude-opus-5-5	8	24	0	0	0	75	0	0	0
+file	-names-five/e.jsonl	1	1	0	0	0	1	0	3	0	0
+file	-names-four/d.jsonl	1	1	0	0	0	1	0	3	0	0
+file	-names-one/a.jsonl	1	1	0	0	0	136	0	138	0	0
+file	-names-three/c.jsonl	1	1	0	0	0	28	0	33	0	0
+file	-names-two/b.jsonl	1	1	0	0	0	52	0	56	0	0
+file	subagents/f.jsonl	1	2	0	0	0	2	0	6	0	0
+file	top-level.jsonl	1	1	0	0	0	1	0	3	0	0
+total	17	15	74	6	17	9	885	14	2369	76	55
+total-model		2	-4	0	0	0	10	0	0	0
+total-model	claude-haiku-5-5	2	2	0	110	0	14	0	4	2
+total-model	claude-opus-5-5	12	35	200	40	60	269	80	0	0
+total-model	later	1	0	0	0	0	4	0	0	0

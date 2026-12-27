@@ -1,0 +1,1 @@
+{"parentUuid":"p-1","isSidechain":false,"sessionId":"sess-a","cwd":"/Users/demo/.t3/scratch/foo","version":"2.1.0","gitBranch":"main","entrypoint":"cli","timestamp":"2026-03-01T10:00:00.000Z","type":"user","uuid":"u-2026-03-01T10:00:00.000Z","message":{"role":"user","content":"intro <user_request>\n  inner\rrest</user_request> out"}}
