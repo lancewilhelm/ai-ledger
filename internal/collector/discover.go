@@ -333,6 +333,22 @@ func Discover(cfg Config) ([]CandidateFile, error) {
 		}
 	}
 
+	// 7. OpenCode: slim snapshot of ~/.local/share/opencode/opencode.db (V2 sessions and usage only)
+	if !cfg.Sources.DisableOpenCode && !cfg.Sources.DisableSQLite && dirExists(cfg.Sources.OpenCodeDir) {
+		oDB := filepath.Join(cfg.Sources.OpenCodeDir, "opencode.db")
+		if st, err := os.Stat(oDB); err == nil && st.Size() > 0 {
+			out = append(out, CandidateFile{
+				Source:   protocol.SourceOpenCode,
+				RelPath:  "opencode.db.zst",
+				AbsPath:  oDB,
+				FileKind: protocol.FileKindSQLiteSnapshot,
+				Size:     st.Size(),
+				Mtime:    maxSQLiteMtime(oDB, st.ModTime().Unix()),
+				IsAppend: false,
+			})
+		}
+	}
+
 	out = discoverEditorSessions(out, cfg.Sources)
 
 	// User-configured extra sources

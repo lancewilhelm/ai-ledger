@@ -64,6 +64,12 @@ var Harnesses = []Harness{
 		off:     func(s *SourcesConfig) *bool { return &s.DisableSkishes },
 	},
 	{
+		ID: "opencode", Label: "OpenCode",
+		Sources: []string{protocol.SourceOpenCode},
+		paths:   func(s SourcesConfig) []string { return []string{s.OpenCodeDir} },
+		off:     func(s *SourcesConfig) *bool { return &s.DisableOpenCode },
+	},
+	{
 		ID: "zed", Label: "Zed",
 		Sources: []string{protocol.SourceZed},
 		paths:   func(s SourcesConfig) []string { return []string{s.ZedDataDir, s.ZedConfigDir} },

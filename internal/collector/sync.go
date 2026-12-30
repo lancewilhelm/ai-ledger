@@ -382,6 +382,11 @@ func (s *Syncer) syncSnapshotFile(ctx context.Context, f CandidateFile, progress
 				s.log.Info("extracting slim Skishes snapshot", "progress", progress, "source", f.Source, "path", f.RelPath, "source_bytes", f.Size)
 			}
 			snapPath, err = CreateSkishesSnapshot(ctx, f.AbsPath)
+		} else if f.Source == protocol.SourceOpenCode {
+			if s.verbose {
+				s.log.Info("extracting slim OpenCode snapshot", "progress", progress, "source", f.Source, "path", f.RelPath, "source_bytes", f.Size)
+			}
+			snapPath, err = CreateOpenCodeSnapshot(ctx, f.AbsPath)
 		} else {
 			if s.verbose {
 				s.log.Info("creating SQLite online snapshot", "progress", progress, "source", f.Source, "path", f.RelPath, "bytes", f.Size)

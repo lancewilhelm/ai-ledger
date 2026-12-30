@@ -35,7 +35,7 @@ func fixtureConfig(t *testing.T) Config {
 		ClaudeDir: filepath.Join(root, ".claude"), CodexDir: filepath.Join(root, ".codex"),
 		ZedDataDir: filepath.Join(root, "zed"), ZedConfigDir: missing,
 		AntigravityDir: missing, GeminiDir: missing, T3Dir: missing, HermesDir: missing,
-		SkishesDir: missing, VSCodeUserDir: missing, CopilotDir: missing,
+		SkishesDir: missing, VSCodeUserDir: missing, CopilotDir: missing, OpenCodeDir: missing,
 	}}
 }
 
@@ -102,6 +102,9 @@ func TestSurveyCountsDisabledHarnesses(t *testing.T) {
 	}
 	if st := byID["hermes"]; st.Installed || st.Files != 0 {
 		t.Fatalf("hermes: want not found, got %+v", st)
+	}
+	if st := byID["opencode"]; st.Installed || st.Files != 0 {
+		t.Fatalf("opencode: want not found, got %+v", st)
 	}
 }
 

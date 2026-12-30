@@ -29,6 +29,7 @@ type SourcesConfig struct {
 	T3Dir            string `json:"t3_dir,omitempty"`
 	HermesDir        string `json:"hermes_dir,omitempty"`
 	SkishesDir       string `json:"skishes_dir,omitempty"`
+	OpenCodeDir      string `json:"opencode_dir,omitempty"`
 	ZedDataDir       string `json:"zed_data_dir,omitempty"`
 	ZedConfigDir     string `json:"zed_config_dir,omitempty"`
 	VSCodeUserDir    string `json:"vscode_user_dir,omitempty"`
@@ -41,6 +42,7 @@ type SourcesConfig struct {
 	DisableT3        bool   `json:"disable_t3,omitempty"`
 	DisableHermes    bool   `json:"disable_hermes,omitempty"`
 	DisableSkishes   bool   `json:"disable_skishes,omitempty"`
+	DisableOpenCode  bool   `json:"disable_opencode,omitempty"`
 	DisableZed       bool   `json:"disable_zed,omitempty"`
 	DisableVSCode    bool   `json:"disable_vscode_chat,omitempty"`
 	DisableCopilot   bool   `json:"disable_copilot_cli,omitempty"`
@@ -52,7 +54,7 @@ type SourcesConfig struct {
 	FullT3Snapshot     bool `json:"full_t3_snapshot,omitempty"` // default false: extract compact T3 metadata/orchestration tables only
 }
 
-// ExtraSource lets users archive arbitrary extra directories (e.g., opencode, gemini CLI, cursor).
+// ExtraSource lets users archive arbitrary extra directories (e.g., gemini CLI, cursor).
 type ExtraSource struct {
 	Name       string   `json:"name"`
 	Dir        string   `json:"dir"`
@@ -101,6 +103,7 @@ func DefaultConfig() Config {
 			T3Dir:            filepath.Join(home, ".t3", "userdata"),
 			HermesDir:        filepath.Join(home, ".hermes"),
 			SkishesDir:       skishesDir,
+			OpenCodeDir:      filepath.Join(dataDir, "opencode"),
 			ZedDataDir:       zedDataDir,
 			ZedConfigDir:     filepath.Join(configDir, "zed"),
 			VSCodeUserDir:    vscodeUserDir,
@@ -185,6 +188,7 @@ func (c *Config) ApplyDefaults() {
 		{&c.Sources.ZedConfigDir, def.Sources.ZedConfigDir},
 		{&c.Sources.VSCodeUserDir, def.Sources.VSCodeUserDir},
 		{&c.Sources.SkishesDir, def.Sources.SkishesDir},
+		{&c.Sources.OpenCodeDir, def.Sources.OpenCodeDir},
 		{&c.Sources.CopilotDir, def.Sources.CopilotDir},
 		{&c.Sources.CodexBarDir, def.Sources.CodexBarDir},
 		{&c.Sources.LimitsPath, def.Sources.LimitsPath},
