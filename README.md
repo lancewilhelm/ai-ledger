@@ -36,6 +36,7 @@ Mac / Linux devices (ai-ledger-collector)
   ├── T3 Code      (~/.t3/userdata/statev2.sqlite slim metadata .zst + usage-model-rates.json)
   ├── Hermes       (~/.hermes/state.db online snapshot .zst)
   ├── Skishes      (~/.skishes/skishes.db slim conversation snapshot .zst)
+  ├── OpenCode     (~/.local/share/opencode/opencode.db slim session snapshot .zst)
   ├── Zed          (threads.db online snapshot and legacy conversation JSON)
   ├── VS Code Chat (workspace and empty-window chat logs, including Copilot)
   └── Copilot CLI  (~/.copilot/session-state/*/events.jsonl)
@@ -410,7 +411,7 @@ ai-ledger-collector setup
    2  [x]  Claude Code   claude       403 files, 1843.8 MB
    3  [ ]  Antigravity   antigravity  236 files, 108.4 MB
    ...
-   9  [x]  Copilot CLI   copilot      installed, no sessions yet
+  10  [x]  Copilot CLI   copilot      installed, no sessions yet
 ```
 
 Type numbers or IDs to toggle them, or type `all`, `none`, or `found` (only the harnesses that are installed here). Press Enter to save.
@@ -424,7 +425,7 @@ ai-ledger-collector sources enable antigravity     # start again
 ai-ledger-collector sources disable all && ai-ledger-collector sources enable claude codex
 ```
 
-The harness IDs are `codex`, `claude`, `antigravity`, `t3`, `hermes`, `skishes`, `zed`, `vscode`, and `copilot`. A running collector applies the change on its next sync, with no restart. Turning a harness off stops new uploads only. Files that the server has already archived stay there. Re-running `init` or the install script keeps your choices.
+The harness IDs are `codex`, `claude`, `antigravity`, `t3`, `hermes`, `skishes`, `opencode`, `zed`, `vscode`, and `copilot`. A running collector applies the change on its next sync, with no restart. Turning a harness off stops new uploads only. Files that the server has already archived stay there. Re-running `init` or the install script keeps your choices.
 
 These commands write the `disable_*` fields under `sources` in the config file, so you can also edit them by hand.
 
@@ -445,13 +446,14 @@ The collector configuration lives at `~/.config/ai-ledger/collector.json`. You c
     "t3_dir": "~/.t3/userdata",
     "hermes_dir": "~/.hermes",
     "skishes_dir": "~/.skishes",
+    "opencode_dir": "~/.local/share/opencode",
     "full_t3_snapshot": false
   },
   "extra_sources": [
     {
-      "name": "opencode",
-      "dir": "~/.local/share/opencode",
-      "extensions": [".json", ".jsonl", ".db"]
+      "name": "cursor",
+      "dir": "~/.cursor",
+      "extensions": [".json", ".jsonl"]
     }
   ]
 }
@@ -466,6 +468,18 @@ The collector does not upload the whole `skishes.db`. It copies only threads, me
 Each Skishes thread becomes a session, and the agent that it belongs to becomes its project. Another household member's agent shows as `Agent (Person)`. Tool steps become tool calls, and reasoning summaries become thinking text. Skishes saves usage once per answer, summed over the answer's model requests. AI Ledger splits it back into one usage event per request, using the exact counts of the last request, so long-context rates apply to each request rather than to the whole answer. A cost that the provider reported, such as an OpenRouter cost, takes precedence over the rate table unless you save a manual rate for that model. Plan providers (ChatGPT and Claude Subscription) report no cost, so AI Ledger estimates the API-equivalent cost from its rate table.
 
 Skishes runs Claude Code with session persistence off, so Claude Subscription answers are not also counted from `~/.claude/projects`.
+
+### OpenCode
+
+The collector reads [OpenCode](https://opencode.ai)'s database, `$XDG_DATA_HOME/opencode/opencode.db` (`~/.local/share/opencode/opencode.db` by default). Override the folder with `opencode_dir`, or turn the source off with `disable_opencode`. The collector skips OpenCode when `disable_sqlite_snapshots` is enabled. Only the OpenCode V2 schema (`session_v2`, `session_message`, `session_part`) is supported.
+
+The collector does not upload the whole `opencode.db`. It copies only sessions, messages, message parts, and project names and paths. Credentials, environment secrets, accounts, key-value settings, blobs, session permissions, share links, and project commands stay on the machine.
+
+Each OpenCode session becomes a session, the session's agent becomes its originator, and a subagent session links to its parent. Text parts become message text, reasoning parts become thinking text, and tool parts become tool calls. Every assistant message with token counts becomes one usage event, with its time to first token and its model variant recorded as the effort. OpenCode does not split cache writes by lifetime, so AI Ledger prices them at the 5-minute write rate.
+
+Models are recorded as `provider/model`, for example `deepspace/qwen4`. The pricing calculator ignores the provider prefix when it looks up rates. The bare Claude aliases that the `claude-agent` provider reports (`opus`, `sonnet`, `haiku`, `fable`, `best`) are recorded as the current Claude models they stand for, such as `claude-opus-5-5`. Costs are always API-equivalent estimates from the rate table, so subscription turns, which OpenCode reports as $0, still show what they would have cost through the API. OpenCode's own cost is used only for models the rate table cannot price. To price a model that the table does not know, such as a free or local model, save a manual rate for it.
+
+The `claude-agent` provider runs Claude Code, which also writes the conversation to `~/.claude/projects` with the entrypoint `opencode`. AI Ledger archives those transcripts but does not count them under Claude Code, so that usage appears once, under OpenCode.
 
 ### Zed and Copilot transcripts
 

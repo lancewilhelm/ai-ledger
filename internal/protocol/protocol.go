@@ -23,6 +23,7 @@ const (
 	SourceT3             = "t3"
 	SourceHermes         = "hermes"
 	SourceSkishes        = "skishes"
+	SourceOpenCode       = "opencode"
 	SourceZed            = "zed"
 	SourceVSCodeChat     = "vscode_chat"
 	SourceCopilotCLI     = "copilot_cli"

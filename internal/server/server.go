@@ -116,6 +116,13 @@ func (s *Server) RecalculateUsageCosts(ctx context.Context) (updatedEvents int64
 			}
 			return currentCost, false
 		}
+		if harness == protocol.SourceOpenCode {
+			// API-equivalent pricing; keep OpenCode's own cost only for models the rate table cannot price.
+			if est := s.pricing.EstimateTotalCost(model, input, cachedRead, cacheWrite5m, cacheWrite1h, output); est > 0 {
+				return est, true
+			}
+			return currentCost, false
+		}
 		if harness == protocol.SourceZed {
 			return s.pricing.EstimateTotalCost(model, input, cachedRead, cacheWrite5m, cacheWrite1h, output), true
 		}

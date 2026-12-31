@@ -50,6 +50,8 @@ func (r *Registry) Parse(ctx context.Context, in FileInput) (*store.ParsedFileBu
 		return r.parseT3(ctx, in)
 	case protocol.SourceHermes:
 		return r.parseHermes(ctx, in)
+	case protocol.SourceOpenCode:
+		return r.parseOpenCode(ctx, in)
 	case protocol.SourceSkishes:
 		return r.parseSkishes(ctx, in)
 	case protocol.SourceZed:

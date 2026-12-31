@@ -437,6 +437,11 @@ func (r *Registry) parseClaude(ctx context.Context, in FileInput) (*store.Parsed
 	if len(messages) == 0 && len(usageEvents) == 0 && len(toolCalls) == 0 {
 		return &store.ParsedFileBundle{}, nil
 	}
+	// OpenCode's claude-agent provider runs Claude Code, which also writes this transcript.
+	// The OpenCode source counts those turns, so the raw file is archived but not parsed here.
+	if originator == protocol.SourceOpenCode {
+		return &store.ParsedFileBundle{}, nil
+	}
 
 	if nativeID == "" {
 		nativeID = base
